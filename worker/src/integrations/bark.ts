@@ -129,7 +129,8 @@ export class BarkChannel implements NotificationChannel {
         method: "POST",
         headers,
         signal,
-        redirect: "error",
+        // Workers rejects `redirect: "error"` before sending. Do not forward Bark credentials to a redirect target.
+        redirect: "manual",
         body: JSON.stringify({
           device_key: deviceKey,
           title: message.title,

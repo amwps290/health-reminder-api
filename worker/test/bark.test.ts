@@ -166,8 +166,20 @@ describe("BarkChannel", () => {
     const channel = new BarkChannel({ BARK_DEVICE_KEY: "fake-key" } as Env, fetcher, logger);
     expect(await channel.send({ title: "test", body: "test", group: "health-test", level: "active" }))
       .toMatchObject({ success: false, errorCode: "BARK_INVALID_RESPONSE", providerMessage: null });
-    expect(fetcher.mock.calls[0]?.[1]).toMatchObject({ signal: expect.any(AbortSignal), redirect: "error" });
+    expect(fetcher.mock.calls[0]?.[1]?.signal).toBeInstanceOf(AbortSignal);
     expect(logger.error.mock.calls.flat().join(" ")).not.toContain("maintenance");
+  });
+
+  it("uses a Workers-compatible redirect mode without following a redirect", async () => {
+    const fetcher = vi.fn<typeof fetch>(async (input, init) => {
+      const request = new Request(input, init);
+      expect(request.redirect).toBe("manual");
+      return new Response(null, { status: 307, headers: { Location: "https://redirect.example.test/push" } });
+    });
+    const channel = new BarkChannel({ BARK_DEVICE_KEY: "fake-key" } as Env, fetcher, { log: vi.fn(), error: vi.fn() });
+    const result = await channel.send({ title: "test", body: "test", group: "health-test", level: "active" });
+    expect(result).toMatchObject({ success: false, httpStatus: 307, errorCode: "BARK_REJECTED_307" });
+    expect(fetcher).toHaveBeenCalledOnce();
   });
 
   it("logs a safe network error classification without exposing notification content", async () => {
