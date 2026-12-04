@@ -20,7 +20,7 @@ export function LoginPage({ connectionError = false }: { connectionError?: boole
   return (
     <main className="login-page">
       <section className="login-panel">
-        <div className="login-brand"><HeartPulse size={28} /><span>健康提醒</span></div>
+        <div className="login-brand"><span className="brand-mark"><HeartPulse size={22} aria-hidden="true" /></span><span>健康提醒</span></div>
         <div className="login-heading">
           <h1>管理端登录</h1>
           <p>输入 Worker 管理令牌</p>

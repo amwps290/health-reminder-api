@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Activity, BellRing, CheckCircle2, Clock3, FileJson, FileUp, RefreshCw, RotateCcw, Server, Table2, TriangleAlert } from "lucide-react";
+import { Activity, BellRing, CheckCircle2, Clock3, FileJson, FileUp, RefreshCw, RotateCcw, Send, Server, Table2, TriangleAlert } from "lucide-react";
 import { useRef, useState } from "react";
 import { api, downloadApiFile, jsonBody } from "../api";
 import { LogoutButton } from "../components/LogoutButton";
@@ -21,6 +21,13 @@ export function SystemPage() {
   const deliveries = useQuery({
     queryKey: ["deliveries"],
     queryFn: () => api<Delivery[]>("/deliveries?limit=50"),
+  });
+  const testPush = useMutation({
+    mutationFn: () => api("/notifications/test", {
+      method: "POST",
+      ...jsonBody({ title: "健康提醒测试", body: "Web 管理端与 Bark 连接正常" }),
+    }),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["system-status"] }),
   });
   const retryJob = useMutation({
     mutationFn: (jobId: string) => api(`/notification-jobs/${jobId}/retry`, { method: "POST" }),
@@ -76,10 +83,8 @@ export function SystemPage() {
 
   return (
     <div className="page-container">
-      <PageHeader title="系统状态" subtitle="调度与推送记录" actions={
-        <>
-          <button className="secondary-button" aria-label="刷新" title="刷新系统状态" onClick={() => { void status.refetch(); void deliveries.refetch(); }}><RefreshCw size={17} /><span>刷新</span></button>
-        </>
+      <PageHeader title="系统状态" subtitle="调度、通知投递与备份" actions={
+        <button className="secondary-button" aria-label="刷新" title="刷新系统状态" onClick={() => { void status.refetch(); void deliveries.refetch(); }}><RefreshCw size={17} aria-hidden="true" /><span>刷新</span></button>
       } />
       {status.isPending && <LoadingView />}
       {status.isError && <ErrorNotice message={status.error.message} />}
@@ -119,6 +124,18 @@ export function SystemPage() {
           </dl>
         </section>
       )}
+
+      <details className="content-section diagnostics-section">
+        <summary>通知诊断</summary>
+        <div className="diagnostics-body">
+          <p>仅在排查推送问题时使用。点击后会向已配置的 Bark 设备发送一条测试通知。</p>
+          <button type="button" className="secondary-button" onClick={() => testPush.mutate()} disabled={testPush.isPending}>
+            <Send size={17} aria-hidden="true" />{testPush.isPending ? "发送中" : "发送 Bark 测试通知"}
+          </button>
+          {testPush.isSuccess && <div className="success-notice" role="status"><CheckCircle2 size={18} />测试通知已被 Bark 接受</div>}
+          {testPush.isError && <ErrorNotice message={testPush.error.message} />}
+        </div>
+      </details>
 
       <section className="content-section backup-section">
         <div className="section-heading"><h2>备份与恢复</h2><span>不包含 Secrets 和 Bark device key</span></div>

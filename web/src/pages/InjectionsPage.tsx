@@ -29,7 +29,7 @@ export function InjectionsPage() {
       {injections.isPending && <LoadingView />}
       {injections.isError && <ErrorNotice message={injections.error.message} />}
       {remove.isError && <ErrorNotice message={remove.error.message} />}
-      {injections.data?.length === 0 && <EmptyState title="还没有注射计划" />}
+      {injections.data?.length === 0 && <EmptyState title="还没有注射计划" description="新增计划后，可查看下次提醒时间和计划侧别。" />}
       <div className="item-grid">
         {injections.data?.map((item) => (
           <article className={`item-card injection-card ${item.enabled ? "" : "disabled"}`} key={item.id}>
@@ -52,7 +52,7 @@ export function InjectionsPage() {
               <div><CalendarRange size={16} /><span>{item.startDate} 至 {item.endDate || "长期"}</span></div>
             </div>
             {item.instructions && <p className="item-note">{item.instructions}</p>}
-            <div className="item-actions injection-card-actions">
+            <div className="item-actions plan-card-actions">
               <button className="secondary-button" onClick={() => setRecording(item)}><History size={16} />执行记录</button>
               <button className="text-button" onClick={() => setEditing(item)}><Pencil size={16} />编辑</button>
               <button className="danger-text-button" onClick={() => window.confirm(`删除“${item.name}”？`) && remove.mutate(item.id)}><Trash2 size={16} />删除</button>

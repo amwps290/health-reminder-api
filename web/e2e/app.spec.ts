@@ -1,7 +1,18 @@
-import { expect, test, type Locator } from "@playwright/test";
+import { expect, test, type Locator, type Page } from "@playwright/test";
 
 async function expectNoHorizontalScroll(element: Locator) {
   await expect.poll(() => element.evaluate((node) => node.scrollWidth - node.clientWidth)).toBeLessThanOrEqual(1);
+}
+
+async function openSecondaryPage(page: Page, label: string) {
+  const nav = page.getByRole("navigation", { name: "主导航", exact: true });
+  await expect(nav).toBeVisible();
+  if (await nav.getByRole("button", { name: /^更多/ }).count()) {
+    await nav.getByRole("button", { name: /^更多/ }).click();
+    await page.getByRole("dialog", { name: "更多" }).getByRole("link", { name: new RegExp(`^${label}`) }).click();
+  } else {
+    await nav.getByRole("link", { name: label, exact: true }).click();
+  }
 }
 
 test("logs in and renders responsive navigation", async ({ page }, testInfo) => {
@@ -12,19 +23,70 @@ test("logs in and renders responsive navigation", async ({ page }, testInfo) => 
   await expect(page.getByRole("heading", { name: "今日", exact: true })).toBeVisible();
 
   if (testInfo.project.name === "mobile") {
+    await page.setViewportSize({ width: 320, height: 640 });
     await expect(page.locator(".bottom-nav")).toBeVisible();
     await expect(page.locator(".sidebar")).toBeHidden();
-    await page.getByRole("link", { name: "系统", exact: true }).click();
+    await expect(page.locator(".bottom-nav .bottom-link")).toHaveCount(5);
+    const more = page.getByRole("button", { name: /^更多/ });
+    await more.click();
+    await expect(page.getByRole("dialog", { name: "更多" })).toBeVisible();
+    await expectNoHorizontalScroll(page.getByRole("dialog", { name: "更多" }).locator(".modal-body"));
+    await page.keyboard.press("Escape");
+    await expect(more).toBeFocused();
+    await openSecondaryPage(page, "系统");
+    await expect(page.getByRole("heading", { name: "系统状态" })).toBeVisible();
+    await expect(page.getByRole("dialog", { name: "更多" })).toHaveCount(0);
+    await expectNoHorizontalScroll(page.locator("html"));
     await page.getByRole("button", { name: "退出登录" }).click();
     await expect(page.getByRole("heading", { name: "管理端登录" })).toBeVisible();
     return;
   } else {
     await expect(page.locator(".sidebar")).toBeVisible();
+    await page.screenshot({ path: `../test-results/${testInfo.project.name}-dashboard.png`, fullPage: true });
+    await page.setViewportSize({ width: 768, height: 1024 });
+    await openSecondaryPage(page, "系统");
+    await expect(page.getByRole("heading", { name: "系统状态" })).toBeVisible();
+    await expectNoHorizontalScroll(page.locator("html"));
   }
-  await page.screenshot({ path: `../test-results/${testInfo.project.name}-dashboard.png`, fullPage: true });
+});
+
+test("shows today's priorities and filters the timeline by reminder type", async ({ page }, testInfo) => {
+  if (testInfo.project.name === "mobile") await page.setViewportSize({ width: 320, height: 640 });
+  await page.clock.setFixedTime(new Date("2026-10-21T01:30:00.000Z"));
+  await page.route("**/api/v1/timeline?*", (route) => route.fulfill({ json: { data: [
+    { id: "preview-medication", source_type: "medication", owner_id: "preview-medication", scheduled_at: "2026-10-21T00:00:00.000Z", title: "服药提醒", body: "服药计划示例\n时段说明", status: "sent", adherence_state: "unrecorded", adherence_status: null },
+    { id: "preview-injection", source_type: "injection", scheduled_at: "2026-10-21T04:00:00.000Z", title: "注射提醒", body: "注射计划示例\n计划侧别：左侧", status: "pending" },
+    { id: "preview-visit", source_type: "event", scheduled_at: "2026-10-21T08:30:00.000Z", title: "复诊提醒", body: "就诊事项示例\n门诊部", status: "pending" },
+  ] } }));
+  await page.route("**/api/v1/pregnancy", (route) => route.fulfill({ json: { data: {
+    configured: true, today: "2026-10-21", currentWeeks: 26, currentDays: 3, calibratedOn: "2026-10-05", dueDate: "2027-01-24", daysUntilDue: 95,
+  } } }));
+  await page.route("**/api/v1/system/status", (route) => route.fulfill({ json: { data: {
+    status: "healthy", statusMessage: "调度与 Bark 最近验证正常", jobs: { pending: 2, retrying: 0, failed: 0, overdue: 0 },
+  } } }));
+  await page.goto("/");
+  await page.getByLabel("管理令牌").fill("local-admin-token-at-least-16");
+  await page.getByRole("button", { name: "登录" }).click();
+  await expect(page.locator(".next-reminder")).toContainText("12:00 · 注射计划示例");
+  const timeline = page.getByRole("region", { name: "今日提醒" });
+  const medication = timeline.getByRole("article", { name: "服药提醒" });
+  await expect(medication).toContainText("推送已发送");
+  await expect(medication).toContainText("执行未记录");
+  await expect(medication.getByRole("button", { name: "已服用", exact: true })).toBeVisible();
+  await expectNoHorizontalScroll(page.locator("html"));
+  await page.screenshot({ path: `../test-results/${testInfo.project.name}-today-overview.png`, fullPage: testInfo.project.name !== "mobile" });
+  const filters = timeline.getByRole("group", { name: "按提醒类型筛选" });
+  const injection = filters.getByRole("button", { name: /^注射/ });
+  await injection.click();
+  await expect(injection).toHaveAttribute("aria-pressed", "true");
+  await expect(timeline.getByRole("article")).toHaveCount(1);
+  await expect(timeline.getByRole("article", { name: "注射提醒" })).toBeVisible();
+  await filters.getByRole("button", { name: /^全部/ }).click();
+  await expect(timeline.getByRole("article")).toHaveCount(3);
 });
 
 test("creates and removes a medication plan", async ({ page }, testInfo) => {
+  if (testInfo.project.name === "mobile") await page.setViewportSize({ width: 320, height: 640 });
   await page.goto("/");
   await page.getByLabel("管理令牌").fill("local-admin-token-at-least-16");
   await page.getByRole("button", { name: "登录" }).click();
@@ -58,6 +120,7 @@ test("creates and removes a medication plan", async ({ page }, testInfo) => {
   await expect(card.getByRole("heading", { name })).toBeVisible();
   await expect(card).toContainText("每隔 3 天");
   await expect(card).toContainText("09:30 2 片");
+  await expectNoHorizontalScroll(page.locator("html"));
 
   await card.getByRole("button", { name: "服用记录" }).click();
   const recordDialog = page.getByRole("dialog", { name: `${name} · 服用记录` });
@@ -132,7 +195,7 @@ test("records pregnancy weight and renders the growth curve", async ({ page }, t
   await page.goto("/");
   await page.getByLabel("管理令牌").fill("local-admin-token-at-least-16");
   await page.getByRole("button", { name: "登录" }).click();
-  await page.getByRole("link", { name: "体重" }).click();
+  await openSecondaryPage(page, "体重");
   await expect(page.getByRole("heading", { name: "体重记录" })).toBeVisible();
 
   const projectOffset = testInfo.project.name === "mobile" ? 32 : 30;
@@ -172,7 +235,7 @@ test("creates and removes a visit question", async ({ page }, testInfo) => {
   await page.goto("/");
   await page.getByLabel("管理令牌").fill("local-admin-token-at-least-16");
   await page.getByRole("button", { name: "登录" }).click();
-  await page.getByRole("link", { name: "医嘱" }).click();
+  await openSecondaryPage(page, "医嘱");
   await expect(page.getByRole("heading", { name: "医嘱与问题" })).toBeVisible();
   await page.getByRole("tab", { name: "就诊问题" }).click();
   await page.getByRole("button", { name: "新增" }).click();

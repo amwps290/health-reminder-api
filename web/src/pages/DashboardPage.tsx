@@ -1,18 +1,36 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Baby, BellRing, Check, CheckCircle2, Clock3, Pencil, RefreshCw, RotateCcw, Send, SkipForward, Syringe, TriangleAlert } from "lucide-react";
-import { useState, type FormEvent, type ReactNode } from "react";
+import { Activity, Baby, CalendarDays, Check, ChevronRight, Clock3, Pencil, Pill, RefreshCw, RotateCcw, SkipForward, Syringe, TriangleAlert } from "lucide-react";
+import { useEffect, useState, type FormEvent, type ReactNode } from "react";
+import { Link } from "react-router-dom";
 import { api, jsonBody } from "../api";
 import { Modal } from "../components/Modal";
 import { PageHeader } from "../components/PageHeader";
 import { EmptyState, ErrorNotice, LoadingView } from "../components/StateViews";
 import { StatusBadge } from "../components/StatusBadge";
 import type { MedicationAdherenceState, MedicationRecord, MedicationRecordStatus, PregnancyStatus, SystemStatus, TimelineJob } from "../types";
-import { addDateDays, BUSINESS_TIME_ZONE, formatDateTime, fromDateTimeInput, todayInBusinessTimeZone } from "../utils";
+import { addDateDays, BUSINESS_TIME_ZONE, fromDateTimeInput, todayInBusinessTimeZone } from "../utils";
+
+const taskKinds = {
+  medication: { label: "服药", icon: Pill },
+  injection: { label: "注射", icon: Syringe },
+  event: { label: "就诊", icon: CalendarDays },
+} as const;
+const filters = ["all", "medication", "injection", "event"] as const;
+const clockFormat = new Intl.DateTimeFormat("zh-CN", {
+  hour: "2-digit", minute: "2-digit", hourCycle: "h23", timeZone: BUSINESS_TIME_ZONE,
+});
+const dateFormat = new Intl.DateTimeFormat("zh-CN", { dateStyle: "full", timeZone: BUSINESS_TIME_ZONE });
 
 export function DashboardPage() {
   const [pregnancyEditorOpen, setPregnancyEditorOpen] = useState(false);
+  const [filter, setFilter] = useState<(typeof filters)[number]>("all");
+  const [now, setNow] = useState(() => new Date());
+  useEffect(() => {
+    const tick = window.setInterval(() => setNow(new Date()), 30_000);
+    return () => window.clearInterval(tick);
+  }, []);
   const queryClient = useQueryClient();
-  const range = getTodayRange();
+  const range = getTodayRange(now);
   const status = useQuery({
     queryKey: ["system-status"],
     queryFn: () => api<SystemStatus>("/system/status"),
@@ -26,13 +44,6 @@ export function DashboardPage() {
     queryKey: ["timeline", range.from, range.to],
     queryFn: () => api<TimelineJob[]>(`/timeline?from=${encodeURIComponent(range.from)}&to=${encodeURIComponent(range.to)}`),
     refetchInterval: 60_000,
-  });
-  const testPush = useMutation({
-    mutationFn: () => api("/notifications/test", {
-      method: "POST",
-      ...jsonBody({ title: "健康提醒测试", body: "Web 管理端与 Bark 连接正常" }),
-    }),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["system-status"] }),
   });
   const recordMedication = useMutation({
     mutationFn: ({ job, recordStatus }: { job: TimelineJob; recordStatus: MedicationRecordStatus }) =>
@@ -52,45 +63,43 @@ export function DashboardPage() {
       ]);
     },
   });
-  const visibleJobs = (timeline.data ?? []).filter((job) => job.status !== "canceled");
-  const adherenceSummary = summarizeMedicationAdherence(timeline.data);
+  const jobs = (timeline.data ?? []).filter((job) => job.status !== "canceled");
+  const counts = { all: jobs.length, medication: 0, injection: 0, event: 0 };
+  for (const job of jobs) counts[job.source_type] += 1;
+  const visibleJobs = filter === "all" ? jobs : jobs.filter((job) => job.source_type === filter);
+  const adherenceSummary = summarizeMedicationAdherence(jobs);
+  const next = jobs.find((job) => job.status === "pending" && Date.parse(job.scheduled_at) >= now.getTime());
 
   return (
-    <div className="page-container">
-      <PageHeader
-        title="今日"
-        subtitle={new Intl.DateTimeFormat("zh-CN", { dateStyle: "full", timeZone: BUSINESS_TIME_ZONE }).format(new Date())}
-        actions={
-          <button className="secondary-button" aria-label="测试 Bark" title="测试 Bark" onClick={() => testPush.mutate()} disabled={testPush.isPending}>
-            <Send size={17} /><span>{testPush.isPending ? "发送中" : "测试 Bark"}</span>
-          </button>
-        }
-      />
+    <div className="page-container dashboard-page">
+      <div className="day-overview">
+        <PageHeader title="今日" subtitle={dateFormat.format(now)} />
+        <div className="next-reminder" aria-label="下一条待发提醒">
+          <Clock3 size={20} aria-hidden="true" />
+          <div>
+            <span>下一条待发提醒 · 北京时间</span>
+            {next ? (
+              <strong><time dateTime={next.scheduled_at}>{clockFormat.format(new Date(next.scheduled_at))}</time> · {next.body.split("\n")[0] || next.title}</strong>
+            ) : <strong>{timeline.isPending ? "正在加载" : timeline.isError ? "暂时无法获取提醒" : "今天没有后续待发提醒"}</strong>}
+          </div>
+        </div>
+      </div>
 
-      {testPush.isSuccess && <div className="success-notice"><CheckCircle2 size={18} />测试通知已被 Bark 接受</div>}
-      {testPush.isError && <ErrorNotice message={testPush.error.message} />}
-      {recordMedication.isError && <ErrorNotice message={recordMedication.error.message} />}
-      {status.isError && <ErrorNotice message={status.error.message} />}
-
-      {pregnancy.isError && <ErrorNotice message={pregnancy.error.message} />}
-      <PregnancyCard
-        pregnancy={pregnancy.data}
-        loading={pregnancy.isPending}
-        onEdit={() => setPregnancyEditorOpen(true)}
-      />
-
-      <section className="metrics-band" aria-label="任务概况">
-        <Metric icon={Clock3} label="计划任务" value={status.data?.jobs.pending ?? "--"} tone="green" />
-        <Metric icon={RefreshCw} label="重试中" value={status.data?.jobs.retrying ?? "--"} tone="amber" />
-        <Metric icon={TriangleAlert} label="失败" value={status.data?.jobs.failed ?? "--"} tone="red" />
-      </section>
-
-      <section className="content-section">
-        <div className="section-heading timeline-heading">
-          <h2>今日提醒</h2>
-          <div className="timeline-heading-meta">
-            <span>{visibleJobs.length} 项</span>
-            {adherenceSummary.total > 0 && (
+      <div className="dashboard-grid">
+        <section className="content-section dashboard-timeline" aria-labelledby="timeline-title">
+          <div className="section-heading timeline-heading">
+            <div><h2 id="timeline-title">今日提醒</h2><p>推送状态与实际执行记录分开显示</p></div>
+            {timeline.data && <span className="timeline-count" role="status">{visibleJobs.length} 项</span>}
+          </div>
+          <div className="timeline-controls">
+            <div className="timeline-filters" role="group" aria-label="按提醒类型筛选">
+              {filters.map((kind) => (
+                <button type="button" key={kind} aria-pressed={filter === kind} onClick={() => setFilter(kind)}>
+                  {kind === "all" ? "全部" : taskKinds[kind].label}{timeline.data && <span>{counts[kind]}</span>}
+                </button>
+              ))}
+            </div>
+            {(filter === "all" || filter === "medication") && adherenceSummary.total > 0 && (
               <div className="adherence-summary" aria-label="今日服药执行汇总">
                 <span className="taken">已服 <strong>{adherenceSummary.taken}</strong></span>
                 <span className="skipped">跳过 <strong>{adherenceSummary.skipped}</strong></span>
@@ -99,50 +108,78 @@ export function DashboardPage() {
               </div>
             )}
           </div>
-        </div>
-        {timeline.isPending && <LoadingView />}
-        {timeline.isError && <ErrorNotice message={timeline.error.message} />}
-        {!timeline.isPending && !timeline.isError && visibleJobs.length === 0 && <EmptyState title="今天没有提醒" />}
-        <div className="task-list">
-          {visibleJobs.map((job) => (
-            <article className={`task-row ${job.adherence_state ? "has-record-actions" : ""}`} key={job.id}>
-              <div className={`task-icon ${job.source_type}`}>
-                {job.source_type === "medication" ? <BellRing size={19} /> : job.source_type === "injection" ? <Syringe size={19} /> : <Clock3 size={19} />}
-              </div>
-              <div className="task-main"><strong>{job.title}</strong><p>{job.body}</p></div>
-              <time>{formatDateTime(job.scheduled_at).slice(-5)}</time>
-              <StatusBadge status={job.status} />
-              {job.source_type === "medication" && job.owner_id && job.adherence_state && (
-                <div className="task-record-panel">
-                  <span className={`adherence-state ${job.adherence_state}`}>{adherenceLabels[job.adherence_state]}</span>
-                  <div className="task-record-actions" role="group" aria-label={`${job.title}服用结果`}>
-                    <button
-                      type="button"
-                      className={job.adherence_status === "taken" ? "active taken" : ""}
-                      aria-label={`${job.title}标记为已服用`}
-                      title="已服用"
-                      aria-pressed={job.adherence_status === "taken"}
-                      disabled={recordMedication.isPending && recordMedication.variables?.job.id === job.id}
-                      onClick={() => recordMedication.mutate({ job, recordStatus: "taken" })}
-                    ><Check size={17} /></button>
-                    <button
-                      type="button"
-                      className={job.adherence_status === "skipped" ? "active skipped" : ""}
-                      aria-label={`${job.title}标记为已跳过`}
-                      title="已跳过"
-                      aria-pressed={job.adherence_status === "skipped"}
-                      disabled={recordMedication.isPending && recordMedication.variables?.job.id === job.id}
-                      onClick={() => recordMedication.mutate({ job, recordStatus: "skipped" })}
-                    ><SkipForward size={17} /></button>
-                  </div>
-                </div>
-              )}
-            </article>
-          ))}
-        </div>
-      </section>
+          {recordMedication.isError && <ErrorNotice message={recordMedication.error.message} />}
+          {timeline.isPending && <LoadingView />}
+          {timeline.isError && <ErrorNotice message={timeline.error.message} />}
+          {!timeline.isPending && !timeline.isError && visibleJobs.length === 0 && (
+            <EmptyState title={filter === "all" ? "今天没有提醒" : `今天没有${taskKinds[filter].label}提醒`} />
+          )}
+          <div className="task-list">
+            {visibleJobs.map((job) => (
+              <DashboardTask key={job.id} job={job}
+                saving={recordMedication.isPending && recordMedication.variables?.job.id === job.id}
+                onRecord={(recordStatus) => recordMedication.mutate({ job, recordStatus })} />
+            ))}
+          </div>
+        </section>
+        <aside className="dashboard-context" aria-label="孕周与推送状态">
+          {pregnancy.isError && <ErrorNotice message={pregnancy.error.message} />}
+          {!pregnancy.isError && (
+            <PregnancyCard pregnancy={pregnancy.data} loading={pregnancy.isPending} onEdit={() => setPregnancyEditorOpen(true)} />
+          )}
+          <section className="dashboard-card" aria-labelledby="delivery-overview-title">
+            <div className="dashboard-card-title">
+              <span className={`dashboard-card-icon ${status.isError ? "unavailable" : status.data?.status ?? ""}`}><Activity size={19} aria-hidden="true" /></span>
+              <div><h2 id="delivery-overview-title">通知状态</h2><p>{status.isError ? "无法获取状态" : status.data?.statusMessage ?? "正在检查调度"}</p></div>
+            </div>
+            <dl className="delivery-metrics">
+              <Metric icon={Clock3} label="待发送" value={status.data?.jobs.pending ?? "—"} tone="green" />
+              <Metric icon={RefreshCw} label="重试中" value={status.data?.jobs.retrying ?? "—"} tone="amber" />
+              <Metric icon={TriangleAlert} label="失败" value={status.data?.jobs.failed ?? "—"} tone="red" />
+            </dl>
+            <div className="dashboard-card-links">
+              <Link className="text-button" to="/system">查看系统状态 <ChevronRight size={15} aria-hidden="true" /></Link>
+            </div>
+          </section>
+        </aside>
+      </div>
       {pregnancyEditorOpen && <PregnancyModal pregnancy={pregnancy.data} onClose={() => setPregnancyEditorOpen(false)} />}
     </div>
+  );
+}
+
+function DashboardTask({ job, saving, onRecord }: {
+  job: TimelineJob;
+  saving: boolean;
+  onRecord: (status: MedicationRecordStatus) => void;
+}) {
+  const Icon = taskKinds[job.source_type].icon;
+  const recording = job.source_type === "medication" && job.owner_id && job.adherence_state;
+
+  return (
+    <article className="task-row" aria-label={job.title}>
+      <div className="task-time">
+        <span className={`task-icon ${job.source_type}`}><Icon size={18} aria-hidden="true" /></span>
+        <time dateTime={job.scheduled_at}>{clockFormat.format(new Date(job.scheduled_at))}</time>
+      </div>
+      <div className="task-main">
+        <h3>{job.title}</h3><p>{job.body}</p>
+        <div className="task-states">
+          <span className="task-state"><span>推送</span><StatusBadge status={job.status} /></span>
+          {recording && <span className="task-state"><span>执行</span><span className={`adherence-state ${recording}`}>{adherenceLabels[recording]}</span></span>}
+        </div>
+        {recording && (
+          <div className="task-record-actions" role="group" aria-label={`${job.title}服用结果`}>
+            <button type="button" className="taken" aria-pressed={job.adherence_status === "taken"} disabled={saving} onClick={() => onRecord("taken")}>
+              <Check size={15} aria-hidden="true" />已服用
+            </button>
+            <button type="button" className="skipped" aria-pressed={job.adherence_status === "skipped"} disabled={saving} onClick={() => onRecord("skipped")}>
+              <SkipForward size={15} aria-hidden="true" />跳过
+            </button>
+          </div>
+        )}
+      </div>
+    </article>
   );
 }
 
@@ -164,37 +201,29 @@ function summarizeMedicationAdherence(jobs?: TimelineJob[]) {
 }
 
 function PregnancyCard({ pregnancy, loading, onEdit }: { pregnancy?: PregnancyStatus; loading: boolean; onEdit: () => void }) {
-  if (loading) {
-    return <section className="pregnancy-card"><LoadingView label="正在计算孕周" /></section>;
-  }
-
-  if (!pregnancy?.configured) {
-    return (
-      <section className="pregnancy-card unconfigured">
-        <div className="pregnancy-icon"><Baby size={22} /></div>
-        <div className="pregnancy-main">
-          <span>孕周提示</span>
-          <strong>尚未校准</strong>
-          <p>输入当前孕周后，系统会按日期自动推算。</p>
-        </div>
-        <button className="primary-button" onClick={onEdit}><Pencil size={17} />校准</button>
-      </section>
-    );
-  }
-
   return (
-    <section className="pregnancy-card">
-      <div className="pregnancy-icon"><Baby size={22} /></div>
-      <div className="pregnancy-main">
-        <span>今日孕周</span>
-        <strong>{pregnancy.currentWeeks} 周 {pregnancy.currentDays} 天</strong>
-        <p>校准于 {pregnancy.calibratedOn} · 预产期 {pregnancy.dueDate}</p>
+    <section className="dashboard-card" aria-labelledby="pregnancy-overview-title">
+      <div className="dashboard-card-title">
+        <span className="dashboard-card-icon pregnancy-icon"><Baby size={20} aria-hidden="true" /></span>
+        <h2 id="pregnancy-overview-title">孕周记录</h2>
       </div>
-      <div className="pregnancy-side">
-        <span>{pregnancy.daysUntilDue >= 0 ? "距 40 周" : "超过 40 周"}</span>
-        <strong>{Math.abs(pregnancy.daysUntilDue)} 天</strong>
-      </div>
-      <button className="secondary-button" onClick={onEdit}><Pencil size={17} />校准</button>
+      {loading ? <LoadingView label="正在计算孕周" /> : (
+        <>
+          <div className="pregnancy-overview">
+            {pregnancy?.configured ? (
+              <>
+                <strong>{pregnancy.currentWeeks} 周 {pregnancy.currentDays} 天</strong>
+                <p>预产期 {pregnancy.dueDate} · 校准于 {pregnancy.calibratedOn}</p>
+                <p>{pregnancy.daysUntilDue >= 0 ? "距 40 周还有" : "已超过 40 周"} {Math.abs(pregnancy.daysUntilDue)} 天</p>
+              </>
+            ) : <p>输入校准日期和当时的孕周，之后会按日期更新。</p>}
+          </div>
+          <div className="dashboard-card-links">
+            <Link className="text-button" to="/weights">体重记录 <ChevronRight size={15} aria-hidden="true" /></Link>
+            <button type="button" className="text-button" onClick={onEdit}><Pencil size={15} aria-hidden="true" />校准孕周</button>
+          </div>
+        </>
+      )}
     </section>
   );
 }
@@ -267,7 +296,7 @@ function PregnancyModal({ pregnancy, onClose }: { pregnancy?: PregnancyStatus; o
 }
 
 function Metric({ icon: Icon, label, value, tone }: { icon: typeof Clock3; label: string; value: ReactNode; tone: string }) {
-  return <div className={`metric metric-${tone}`}><Icon size={20} /><div><strong>{value}</strong><span>{label}</span></div></div>;
+  return <div className={`metric metric-${tone}`}><dt><Icon size={14} aria-hidden="true" />{label}</dt><dd>{value}</dd></div>;
 }
 
 function Field({ label, children }: { label: string; children: ReactNode }) {
@@ -299,8 +328,8 @@ function diffDays(from: string, to: string): number {
   );
 }
 
-function getTodayRange() {
-  const today = todayInBusinessTimeZone();
+function getTodayRange(now: Date) {
+  const today = todayInBusinessTimeZone(now);
   const nextMidnight = fromDateTimeInput(`${addDateDays(today, 1)}T00:00`);
   return {
     from: fromDateTimeInput(`${today}T00:00`),

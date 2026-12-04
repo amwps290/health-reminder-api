@@ -28,7 +28,7 @@ export function MedicationsPage() {
       {medications.isPending && <LoadingView />}
       {medications.isError && <ErrorNotice message={medications.error.message} />}
       {remove.isError && <ErrorNotice message={remove.error.message} />}
-      {medications.data?.length === 0 && <EmptyState title="还没有服药计划" />}
+      {medications.data?.length === 0 && <EmptyState title="还没有服药计划" description="新增计划后，可以为每个服药时段设置提醒。" />}
       <div className="item-grid">
         {medications.data?.map((item) => (
           <article className={`item-card ${item.enabled ? "" : "disabled"}`} key={item.id}>
@@ -42,8 +42,8 @@ export function MedicationsPage() {
               <div><CalendarRange size={16} /><span>{item.schedule.startDate} 至 {item.schedule.endDate || "长期"}</span></div>
             </div>
             {item.instructions && <p className="item-note">{item.instructions}</p>}
-            <div className="item-actions">
-              <button className="text-button" onClick={() => setRecording(item)}><History size={16} />服用记录</button>
+            <div className="item-actions plan-card-actions">
+              <button className="secondary-button" onClick={() => setRecording(item)}><History size={16} />服用记录</button>
               <button className="text-button" onClick={() => setEditing(item)}><Pencil size={16} />编辑</button>
               <button className="danger-text-button" onClick={() => window.confirm(`删除“${item.name}”？`) && remove.mutate(item.id)}><Trash2 size={16} />删除</button>
             </div>

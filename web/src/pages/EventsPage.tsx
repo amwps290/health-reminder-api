@@ -34,7 +34,7 @@ export function EventsPage() {
       {events.isPending && <LoadingView />}
       {events.isError && <ErrorNotice message={events.error.message} />}
       {remove.isError && <ErrorNotice message={remove.error.message} />}
-      {events.data?.length === 0 && <EmptyState title="还没有挂号或检查事项" />}
+      {events.data?.length === 0 && <EmptyState title="还没有挂号或检查事项" description="可以记录挂号、检查或复诊时间，并设置提醒。" />}
       <div className="item-grid">
         {events.data?.map((item) => (
           <article className={`item-card ${item.enabled ? "" : "disabled"}`} key={item.id}>

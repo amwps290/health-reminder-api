@@ -29,7 +29,7 @@ export function Modal({ title, children, onClose, className }: { title: string; 
   function trapFocus(event: KeyboardEvent<HTMLElement>): void {
     if (event.key !== "Tab") return;
     const focusable = Array.from(dialogRef.current?.querySelectorAll<HTMLElement>(focusableSelector) || [])
-      .filter((element) => !element.hasAttribute("disabled") && element.tabIndex !== -1);
+      .filter((element) => element.tabIndex !== -1 && element.getClientRects().length > 0);
     if (!focusable.length) {
       event.preventDefault();
       dialogRef.current?.focus();
@@ -51,7 +51,7 @@ export function Modal({ title, children, onClose, className }: { title: string; 
       <section ref={dialogRef} className={className ? `modal ${className}` : "modal"} role="dialog" aria-modal="true" aria-labelledby={titleId} tabIndex={-1} onKeyDown={trapFocus}>
         <header className="modal-header">
           <h2 id={titleId}>{title}</h2>
-          <button type="button" className="icon-button" onClick={onClose} aria-label="关闭"><X size={20} /></button>
+          <button type="button" className="icon-button" onClick={onClose} aria-label="关闭"><X size={20} aria-hidden="true" /></button>
         </header>
         <div className="modal-body">{children}</div>
       </section>
