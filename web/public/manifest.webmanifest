@@ -4,8 +4,8 @@
   "description": "个人服药与就诊提醒管理",
   "start_url": "/",
   "display": "standalone",
-  "background_color": "#f3f6f4",
-  "theme_color": "#1f6f5b",
+  "background_color": "#faf8f2",
+  "theme_color": "#faf8f2",
   "lang": "zh-CN",
   "icons": [
     {
