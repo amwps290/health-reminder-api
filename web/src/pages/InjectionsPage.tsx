@@ -1,12 +1,11 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { CalendarClock, CalendarRange, CheckCircle2, Clock3, History, MapPin, Pencil, Plus, Repeat2, Send, SkipForward, Syringe, Trash2 } from "lucide-react";
-import { useState, type FormEvent, type ReactNode } from "react";
+import { useRef, useState, type FormEvent, type ReactNode } from "react";
 import { api, jsonBody } from "../api";
 import { Modal } from "../components/Modal";
 import { NotificationTestFeedback } from "../components/NotificationTestFeedback";
 import { PageHeader } from "../components/PageHeader";
 import { EmptyState, ErrorNotice, LoadingView } from "../components/StateViews";
-import { TimeDialInput } from "../components/TimeDialInput";
 import type { Injection, InjectionInput, InjectionRecord, InjectionRecordStatus, InjectionSide, NotificationTestResult } from "../types";
 import { formatDateTime, fromDateTimeInput, todayInBusinessTimeZone, toDateTimeInput } from "../utils";
 
@@ -23,9 +22,9 @@ export function InjectionsPage() {
   });
 
   return (
-    <div className="page-container">
+    <div className="page-container injections-page">
       <PageHeader title="注射计划" subtitle={`${injections.data?.filter((item) => item.enabled).length ?? 0} 个启用计划`} actions={
-        <button className="primary-button" aria-label="新增" title="新增注射计划" onClick={() => setEditing("new")}><Plus size={18} /><span>新增</span></button>
+        <button className="primary-button" onClick={() => setEditing("new")}><Plus size={18} /><span>新增计划</span></button>
       } />
       {injections.isPending && <LoadingView />}
       {injections.isError && <ErrorNotice message={injections.error.message} />}
@@ -33,20 +32,28 @@ export function InjectionsPage() {
       {injections.data?.length === 0 && <EmptyState title="还没有注射计划" />}
       <div className="item-grid">
         {injections.data?.map((item) => (
-          <article className={`item-card ${item.enabled ? "" : "disabled"}`} key={item.id}>
+          <article className={`item-card injection-card ${item.enabled ? "" : "disabled"}`} key={item.id}>
             <div className="item-card-header">
               <div className="item-title"><span className="item-icon injection"><Syringe size={19} /></span><div><h2>{item.name}</h2><p>{item.dose || "未填写剂量"}</p></div></div>
               <span className={item.enabled ? "enabled-label" : "disabled-label"}>{item.enabled ? "启用" : "停用"}</span>
             </div>
+            <div className="injection-next">
+              <CalendarClock size={20} aria-hidden="true" />
+              <div>
+                <span>下次计划</span>
+                {item.nextScheduledDate && item.nextSide ? (
+                  <strong><time dateTime={`${item.nextScheduledDate}T${item.localTime}`}>{item.nextScheduledDate} {item.localTime}</time> · {sideLabels[item.nextSide]}</strong>
+                ) : <strong>{item.enabled ? "没有待执行的日期" : "当前未启用"}</strong>}
+              </div>
+            </div>
             <div className="item-details">
-              <div><Clock3 size={16} /><span>{item.localTime} · {formatInterval(item.intervalDays)}</span></div>
-              <div><Repeat2 size={16} /><span>下一次预计{sideLabels[item.nextSide]}（按真实完成记录）</span></div>
+              <div><Clock3 size={16} /><span>{formatInterval(item.intervalDays)} · {item.localTime}</span></div>
               <div><MapPin size={16} /><span>{item.site || "未指定部位"}</span></div>
               <div><CalendarRange size={16} /><span>{item.startDate} 至 {item.endDate || "长期"}</span></div>
             </div>
             {item.instructions && <p className="item-note">{item.instructions}</p>}
-            <div className="item-actions">
-              <button className="text-button" onClick={() => setRecording(item)}><History size={16} />执行记录</button>
+            <div className="item-actions injection-card-actions">
+              <button className="secondary-button" onClick={() => setRecording(item)}><History size={16} />执行记录</button>
               <button className="text-button" onClick={() => setEditing(item)}><Pencil size={16} />编辑</button>
               <button className="danger-text-button" onClick={() => window.confirm(`删除“${item.name}”？`) && remove.mutate(item.id)}><Trash2 size={16} />删除</button>
             </div>
@@ -121,7 +128,7 @@ function InjectionModal({ injection, onClose }: { injection: Injection | null; o
   }
 
   return (
-    <Modal title={injection ? "编辑注射计划" : "新增注射计划"} onClose={onClose}>
+    <Modal title={injection ? "编辑注射计划" : "新增注射计划"} onClose={onClose} className="injection-dialog">
       <form className="form-stack" onSubmit={submit}>
         {formError && <ErrorNotice message={formError} />}
         {mutation.isError && <ErrorNotice message={mutation.error.message} />}
@@ -133,10 +140,7 @@ function InjectionModal({ injection, onClose }: { injection: Injection | null; o
         </div>
         <div className="form-grid two-columns">
           <Field label="注射部位"><input value={form.site} onChange={(event) => setForm({ ...form, site: event.target.value })} maxLength={120} placeholder="例如：腹部" /></Field>
-          <div className="field-group">
-            <span>注射时间</span>
-            <TimeDialInput value={form.localTime} ariaLabel="注射时间" onChange={(value) => setForm({ ...form, localTime: value })} />
-          </div>
+          <Field label="注射时间"><input type="time" value={form.localTime} onChange={(event) => setForm({ ...form, localTime: event.target.value })} required /></Field>
         </div>
         <div className="form-grid two-columns">
           <Field label="开始日期"><input type="date" value={form.startDate} onChange={(event) => setForm({ ...form, startDate: event.target.value })} required /></Field>
@@ -153,9 +157,10 @@ function InjectionModal({ injection, onClose }: { injection: Injection | null; o
             </div>
           </div>
         </div>
-        <div className="rotation-preview"><Repeat2 size={18} /><span>{formatInterval(form.intervalDays)} · {sideLabels[form.firstSide]} → {sideLabels[oppositeSide(form.firstSide)]} → {sideLabels[form.firstSide]}</span></div>
+        <div className="rotation-preview"><Repeat2 size={18} /><span>初始轮换：{sideLabels[form.firstSide]} → {sideLabels[oppositeSide(form.firstSide)]} → {sideLabels[form.firstSide]}。保存实际侧别后，提醒会重新计算。</span></div>
         <Field label="注射说明"><textarea value={form.instructions} onChange={(event) => setForm({ ...form, instructions: event.target.value })} rows={3} maxLength={1000} placeholder="按医嘱记录注意事项" /></Field>
         <label className="toggle-row"><input type="checkbox" checked={form.enabled} onChange={(event) => setForm({ ...form, enabled: event.target.checked })} /><span>启用计划</span></label>
+        <p className="injection-field-hint injection-test-hint">测试通知使用表单里的计划，不参考已保存的执行记录。</p>
         <div className="form-actions split-actions">
           <button type="button" className="secondary-button" onClick={test} disabled={testNotification.isPending || mutation.isPending}><Send size={17} />{testNotification.isPending ? "发送中" : "测试通知"}</button>
           <div><button type="button" className="secondary-button" onClick={onClose}>取消</button><button type="submit" className="primary-button" disabled={mutation.isPending || testNotification.isPending}>{mutation.isPending ? "保存中" : "保存"}</button></div>
@@ -169,7 +174,7 @@ interface RecordForm {
   scheduledDate: string;
   status: InjectionRecordStatus;
   completedAt: string;
-  actualSide: InjectionSide;
+  actualSide: InjectionSide | null;
   rescheduledTo: string;
   notes: string;
 }
@@ -180,10 +185,13 @@ function InjectionRecordsModal({ injection, onClose }: { injection: Injection; o
     queryKey: ["injection-records", injection.id],
     queryFn: () => api<InjectionRecord[]>(`/injections/${injection.id}/records`),
   });
-  const [form, setForm] = useState<RecordForm>(() => emptyRecordForm(injection));
+  const dateInput = useRef<HTMLInputElement>(null);
+  const [form, setForm] = useState<RecordForm>(emptyRecordForm);
+  const [editingRecordId, setEditingRecordId] = useState<string | null>(null);
+  const [formError, setFormError] = useState<string | null>(null);
   const save = useMutation({
-    mutationFn: () => api<InjectionRecord>(`/injections/${injection.id}/records`, {
-      method: "POST",
+    mutationFn: () => api<InjectionRecord>(`/injections/${injection.id}/records${editingRecordId ? `/${editingRecordId}` : ""}`, {
+      method: editingRecordId ? "PUT" : "POST",
       ...jsonBody({
         scheduledDate: form.scheduledDate,
         status: form.status,
@@ -198,8 +206,8 @@ function InjectionRecordsModal({ injection, onClose }: { injection: Injection; o
         queryClient.invalidateQueries({ queryKey: ["injection-records", injection.id] }),
         refresh(queryClient),
       ]);
-      const current = await api<Injection>(`/injections/${injection.id}`);
-      setForm(emptyRecordForm(current));
+      setForm(emptyRecordForm());
+      setEditingRecordId(null);
     },
   });
   const remove = useMutation({
@@ -212,20 +220,42 @@ function InjectionRecordsModal({ injection, onClose }: { injection: Injection; o
     },
   });
 
+  function cancelEdit(): void {
+    save.reset();
+    setFormError(null);
+    setEditingRecordId(null);
+    setForm(emptyRecordForm());
+  }
+
   function editRecord(record: InjectionRecord): void {
+    save.reset();
+    setEditingRecordId(record.id);
+    setFormError(null);
     setForm({
       scheduledDate: record.scheduledDate,
       status: record.status,
       completedAt: record.completedAt ? toDateTimeInput(record.completedAt) : toDateTimeInput(new Date().toISOString()),
-      actualSide: record.actualSide || injection.nextSide,
+      actualSide: record.actualSide,
       rescheduledTo: record.rescheduledTo || record.scheduledDate,
       notes: record.notes,
     });
+    dateInput.current?.focus();
+  }
+
+  function submitRecord(event: FormEvent): void {
+    event.preventDefault();
+    if (form.status === "completed" && !form.actualSide) {
+      setFormError("请选择实际注射侧别");
+      return;
+    }
+    setFormError(null);
+    save.mutate();
   }
 
   return (
-    <Modal title={`${injection.name} · 执行记录`} onClose={onClose}>
-      <form className="form-stack" onSubmit={(event) => { event.preventDefault(); save.mutate(); }}>
+    <Modal title={`${injection.name} · 执行记录`} onClose={onClose} className="injection-dialog">
+      <form className="form-stack" onSubmit={submitRecord}>
+        {formError && <ErrorNotice message={formError} />}
         {save.isError && <ErrorNotice message={save.error.message} />}
         {remove.isError && <ErrorNotice message={remove.error.message} />}
         {save.isSuccess && <div className="success-notice" role="status"><CheckCircle2 size={18} />执行记录已保存，后续侧别已重新计算</div>}
@@ -238,26 +268,27 @@ function InjectionRecordsModal({ injection, onClose }: { injection: Injection; o
           </div>
         </div>
         <div className="form-grid two-columns">
-          <Field label="原计划日期"><input type="date" value={form.scheduledDate} onChange={(event) => setForm({ ...form, scheduledDate: event.target.value })} required /></Field>
+          <Field label="原计划日期"><input ref={dateInput} type="date" value={form.scheduledDate} onChange={(event) => setForm({ ...form, scheduledDate: event.target.value })} required /></Field>
           {form.status === "rescheduled" ? (
             <Field label="改期到"><input type="date" value={form.rescheduledTo} onChange={(event) => setForm({ ...form, rescheduledTo: event.target.value })} required /></Field>
           ) : form.status === "completed" ? (
             <Field label="实际完成时间"><input type="datetime-local" value={form.completedAt} onChange={(event) => setForm({ ...form, completedAt: event.target.value })} required /></Field>
-          ) : <div />}
+          ) : null}
         </div>
         {form.status === "completed" && (
           <div className="field-group">
             <span>实际注射侧别</span>
+            <small className="injection-field-hint">请选择实际使用的一侧，不会自动填入提醒侧别。</small>
             <div className="segmented-control side-control" role="group" aria-label="实际注射侧别">
               {(["left", "right"] as const).map((side) => (
-                <button type="button" key={side} className={form.actualSide === side ? "active" : ""} aria-pressed={form.actualSide === side} onClick={() => setForm({ ...form, actualSide: side })}>{sideLabels[side]}</button>
+                <button type="button" key={side} className={form.actualSide === side ? "active" : ""} aria-pressed={form.actualSide === side} onClick={() => { setForm({ ...form, actualSide: side }); setFormError(null); }}>{sideLabels[side]}</button>
               ))}
             </div>
           </div>
         )}
         <Field label="备注"><textarea rows={2} maxLength={1000} value={form.notes} onChange={(event) => setForm({ ...form, notes: event.target.value })} placeholder="可记录实际部位、剂量或异常情况" /></Field>
         <div className="form-actions">
-          <button type="button" className="secondary-button" onClick={onClose}>关闭</button>
+          <button type="button" className="secondary-button" onClick={editingRecordId ? cancelEdit : onClose} disabled={save.isPending}>{editingRecordId ? "取消编辑" : "关闭"}</button>
           <button type="submit" className="primary-button" disabled={save.isPending}>{save.isPending ? "保存中" : "保存记录"}</button>
         </div>
       </form>
@@ -272,10 +303,11 @@ function InjectionRecordsModal({ injection, onClose }: { injection: Injection; o
             <div className="injection-history-row" key={record.id}>
               <div>
                 <strong>{record.scheduledDate} · {recordStatusLabel(record)}</strong>
-                <span>{record.completedAt ? formatDateTime(record.completedAt) : record.rescheduledTo ? `改到 ${record.rescheduledTo}` : record.notes || "未填写备注"}</span>
+                {(record.completedAt || record.rescheduledTo) && <span>{record.completedAt ? formatDateTime(record.completedAt) : `改到 ${record.rescheduledTo}`}</span>}
+                {record.notes && <span>{record.notes}</span>}
               </div>
               <div className="compact-actions">
-                <button type="button" className="icon-button" aria-label={`编辑 ${record.scheduledDate} 执行记录`} onClick={() => editRecord(record)}><Pencil size={16} /></button>
+                <button type="button" className="icon-button" aria-label={`编辑 ${record.scheduledDate} 执行记录`} disabled={save.isPending} onClick={() => editRecord(record)}><Pencil size={16} /></button>
                 <button type="button" className="icon-button danger" aria-label={`删除 ${record.scheduledDate} 执行记录`} onClick={() => window.confirm("删除这条执行记录？") && remove.mutate(record.id)}><Trash2 size={16} /></button>
               </div>
             </div>
@@ -286,13 +318,13 @@ function InjectionRecordsModal({ injection, onClose }: { injection: Injection; o
   );
 }
 
-function emptyRecordForm(injection: Injection): RecordForm {
+function emptyRecordForm(): RecordForm {
   const today = todayInBusinessTimeZone();
   return {
     scheduledDate: today,
     status: "completed",
     completedAt: toDateTimeInput(new Date().toISOString()),
-    actualSide: injection.nextSide,
+    actualSide: null,
     rescheduledTo: today,
     notes: "",
   };

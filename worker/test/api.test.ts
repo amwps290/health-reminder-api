@@ -167,9 +167,7 @@ describe("health reminder API", () => {
     const canceledTimeline = await request(
       `/api/v1/timeline?from=${encodeURIComponent(canceledJob!.scheduled_at)}&to=${encodeURIComponent(canceledJob!.scheduled_at)}`,
     );
-    expect(await canceledTimeline.json()).toMatchObject({
-      data: [{ id: canceledJob!.id, adherence_state: null }],
-    });
+    expect(await canceledTimeline.json()).toMatchObject({ data: [] });
   });
 
   it("materializes medication recurrence rules and per-time doses", async () => {
@@ -320,8 +318,10 @@ describe("health reminder API", () => {
       }),
     });
     expect(created.status).toBe(201);
-    const injection = (await created.json() as { data: { id: string; version: number } }).data;
-    expect(injection.version).toBe(1);
+    const injection = (await created.json() as {
+      data: { id: string; version: number; nextSide: string; nextScheduledDate: string };
+    }).data;
+    expect(injection).toMatchObject({ version: 1, nextSide: "left", nextScheduledDate: tomorrow });
 
     const jobs = await env.DB
       .prepare(
@@ -333,10 +333,9 @@ describe("health reminder API", () => {
     expect(jobs.results).toHaveLength(3);
     expect(jobs.results.map((job) => job.body)).toEqual([
       expect.stringContaining("腹部左侧"),
-      expect.stringContaining("腹部左侧"),
+      expect.stringContaining("腹部右侧"),
       expect.stringContaining("腹部左侧"),
     ]);
-
     const updated = await request(`/api/v1/injections/${injection.id}`, {
       method: "PUT",
       body: JSON.stringify({
@@ -413,6 +412,8 @@ describe("health reminder API", () => {
       .all<{ body: string }>();
     expect(afterSkip.results).toHaveLength(1);
     expect(afterSkip.results[0]?.body).toContain("腹部右侧");
+    const current = await request(`/api/v1/injections/${injection.id}`);
+    expect(await current.json()).toMatchObject({ data: { nextSide: "right", nextScheduledDate: addLocalDays(tomorrow, 2) } });
 
     const records = await request(`/api/v1/injections/${injection.id}/records`);
     expect((await records.json() as { data: unknown[] }).data).toHaveLength(2);

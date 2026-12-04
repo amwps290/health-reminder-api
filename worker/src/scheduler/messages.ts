@@ -1,13 +1,5 @@
 import type { BarkMessage } from "../integrations/bark";
-import {
-  addLocalDays,
-  compareDates,
-  dateInTimeZone,
-  differenceInLocalDays,
-  localDateTimeToInstant,
-} from "../core/time";
-
-export type InjectionSide = "left" | "right";
+import { createInjectionRotation, type InjectionSide } from "./injection-rotation";
 
 export interface InjectionMessageInput {
   name: string;
@@ -83,23 +75,12 @@ export function nextInjectionOccurrence(
   now = new Date(),
   timeZone = "Asia/Shanghai",
 ): { date: string; side: InjectionSide } | null {
-  const today = dateInTimeZone(now, timeZone);
-  let date = compareDates(input.startDate, today) >= 0 ? input.startDate : today;
-  const elapsed = differenceInLocalDays(input.startDate, date);
-  const remainder = elapsed % input.intervalDays;
-  if (remainder !== 0) date = addLocalDays(date, input.intervalDays - remainder);
-
-  if (
-    date === today &&
-    localDateTimeToInstant(date, input.localTime, timeZone).getTime() < now.getTime()
-  ) {
-    date = addLocalDays(date, input.intervalDays);
-  }
-  if (input.endDate && compareDates(date, input.endDate) > 0) return null;
-
-  const injectionNumber = differenceInLocalDays(input.startDate, date) / input.intervalDays;
-  const side = injectionNumber % 2 === 0
-    ? input.firstSide
-    : input.firstSide === "left" ? "right" : "left";
-  return { date, side };
+  return createInjectionRotation({
+    start_date: input.startDate,
+    end_date: input.endDate,
+    local_time: input.localTime,
+    timezone: timeZone,
+    interval_days: input.intervalDays,
+    first_side: input.firstSide,
+  }, [], now).nextUpcoming();
 }

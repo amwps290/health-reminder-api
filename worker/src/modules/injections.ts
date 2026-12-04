@@ -1,10 +1,11 @@
 import { Hono } from "hono";
 import { z } from "zod";
-import { AppError, notFound } from "../core/errors";
+import { AppError, conflict, notFound } from "../core/errors";
 import { parseJson } from "../core/http";
 import { isDateString, isInstantString, isTimeString } from "../core/time";
 import { DEFAULT_PROFILE_ID, getConfig, type AppContext } from "../core/types";
 import { sendBarkTest } from "../integrations/bark";
+import { getInjectionRotation, isInjectionPlanDate, type InjectionSchedule } from "../scheduler/injection-rotation";
 import { regenerateInjectionJobs } from "../scheduler/materialize";
 import { injectionMessage, nextInjectionOccurrence } from "../scheduler/messages";
 
@@ -46,24 +47,17 @@ const injectionRecordInput = z
     }
   });
 
-export interface InjectionRow {
+export interface InjectionRow extends InjectionSchedule {
   id: string;
   name: string;
   dose: string;
   site: string;
   instructions: string;
-  start_date: string;
-  end_date: string | null;
-  local_time: string;
-  timezone: string;
-  interval_days: number;
-  first_side: "left" | "right";
   enabled: number;
   version: number;
   materialized_through: string | null;
   created_at: string;
   updated_at: string;
-  last_completed_side: "left" | "right" | null;
 }
 
 interface InjectionRecordRow {
@@ -87,7 +81,7 @@ injectionRoutes.post("/test-notification", async (context) => {
   if (!occurrence) {
     throw new AppError(400, "NO_FUTURE_INJECTION", "计划范围内没有下一次注射");
   }
-  const message = injectionMessage(input, input.firstSide);
+  const message = injectionMessage(input, occurrence.side);
   const result = await sendBarkTest(context.env, message);
   return context.json({
     data: {
@@ -95,7 +89,7 @@ injectionRoutes.post("/test-notification", async (context) => {
       title: message.title,
       body: message.body,
       scheduledDate: occurrence.date,
-      side: input.firstSide,
+      side: occurrence.side,
       ...result,
     },
   });
@@ -106,17 +100,14 @@ injectionRoutes.get("/", async (context) => {
     .prepare(
       `SELECT p.id, p.name, p.dose, p.site, p.instructions, p.start_date, p.end_date, p.local_time,
               timezone, interval_days, first_side, enabled, version,
-              materialized_through, p.created_at, p.updated_at,
-              (SELECT actual_side FROM injection_records r
-               WHERE r.plan_id = p.id AND r.status = 'completed'
-               ORDER BY r.completed_at DESC LIMIT 1) AS last_completed_side
+              materialized_through, p.created_at, p.updated_at
        FROM injection_plans p
        WHERE profile_id = ?
        ORDER BY enabled DESC, name`,
     )
     .bind(DEFAULT_PROFILE_ID)
     .all<InjectionRow>();
-  return context.json({ data: results.map(serializeInjection) });
+  return context.json({ data: await Promise.all(results.map((row) => serializeInjection(context.env.DB, row))) });
 });
 
 injectionRoutes.get("/:id/records", async (context) => {
@@ -136,12 +127,10 @@ injectionRoutes.get("/:id/records", async (context) => {
 
 injectionRoutes.post("/:id/records", async (context) => {
   const id = context.req.param("id");
-  await getInjection(context.env.DB, id);
+  const plan = await getInjection(context.env.DB, id);
   const input = await parseJson(context, injectionRecordInput);
   const now = new Date();
-  if (input.status === "completed" && Date.parse(input.completedAt!) > now.getTime() + 5 * 60_000) {
-    throw new AppError(400, "FUTURE_COMPLETION_TIME", "实际完成时间不能晚于当前时间");
-  }
+  validateInjectionRecord(plan, input, now);
   const timestamp = now.toISOString();
   const recordId = crypto.randomUUID();
   await context.env.DB
@@ -161,12 +150,7 @@ injectionRoutes.post("/:id/records", async (context) => {
     .bind(
       recordId,
       id,
-      input.scheduledDate,
-      input.status,
-      input.status === "completed" ? input.completedAt : null,
-      input.status === "completed" ? input.actualSide : null,
-      input.status === "rescheduled" ? input.rescheduledTo : null,
-      input.notes,
+      ...injectionRecordValues(input),
       timestamp,
       timestamp,
     )
@@ -183,6 +167,29 @@ injectionRoutes.post("/:id/records", async (context) => {
   return context.json({ data: serializeInjectionRecord(record!) }, 201);
 });
 
+injectionRoutes.put("/:id/records/:recordId", async (context) => {
+  const id = context.req.param("id");
+  const recordId = context.req.param("recordId");
+  const plan = await getInjection(context.env.DB, id);
+  const record = await getInjectionRecord(context.env.DB, id, recordId);
+  const input = await parseJson(context, injectionRecordInput);
+  const now = new Date();
+  validateInjectionRecord(plan, input, now);
+  const result = await context.env.DB.prepare(
+    `UPDATE injection_records
+     SET scheduled_date = ?, status = ?, completed_at = ?, actual_side = ?, rescheduled_to = ?, notes = ?, updated_at = ?
+     WHERE id = ? AND plan_id = ? AND NOT EXISTS (
+       SELECT 1 FROM injection_records other WHERE other.plan_id = ? AND other.scheduled_date = ? AND other.id != ?
+     )`,
+  ).bind(...injectionRecordValues(input), now.toISOString(), record.id, id, id, input.scheduledDate, record.id).run();
+  if (!result.meta.changes) {
+    await getInjectionRecord(context.env.DB, id, recordId);
+    throw conflict("该日期已有执行记录，请先编辑已有记录");
+  }
+  await rematerializeAfterRecordChange(context.env.DB, id, now, context.env);
+  return context.json({ data: serializeInjectionRecord(await getInjectionRecord(context.env.DB, id, recordId)) });
+});
+
 injectionRoutes.delete("/:id/records/:recordId", async (context) => {
   const id = context.req.param("id");
   await getInjection(context.env.DB, id);
@@ -196,7 +203,8 @@ injectionRoutes.delete("/:id/records/:recordId", async (context) => {
 });
 
 injectionRoutes.get("/:id", async (context) => {
-  return context.json({ data: serializeInjection(await getInjection(context.env.DB, context.req.param("id"))) });
+  const plan = await getInjection(context.env.DB, context.req.param("id"));
+  return context.json({ data: await serializeInjection(context.env.DB, plan) });
 });
 
 injectionRoutes.post("/", async (context) => {
@@ -231,7 +239,7 @@ injectionRoutes.post("/", async (context) => {
     )
     .run();
   await regenerateInjectionJobs(context.env.DB, id, now, getConfig(context.env));
-  return context.json({ data: serializeInjection(await getInjection(context.env.DB, id)) }, 201);
+  return context.json({ data: await serializeInjection(context.env.DB, await getInjection(context.env.DB, id)) }, 201);
 });
 
 injectionRoutes.put("/:id", async (context) => {
@@ -265,7 +273,7 @@ injectionRoutes.put("/:id", async (context) => {
     )
     .run();
   await regenerateInjectionJobs(context.env.DB, id, now, getConfig(context.env));
-  return context.json({ data: serializeInjection(await getInjection(context.env.DB, id)) });
+  return context.json({ data: await serializeInjection(context.env.DB, await getInjection(context.env.DB, id)) });
 });
 
 injectionRoutes.delete("/:id", async (context) => {
@@ -290,10 +298,7 @@ async function getInjection(database: D1Database, id: string): Promise<Injection
     .prepare(
       `SELECT p.id, p.name, p.dose, p.site, p.instructions, p.start_date, p.end_date, p.local_time,
               timezone, interval_days, first_side, enabled, version,
-              materialized_through, p.created_at, p.updated_at,
-              (SELECT actual_side FROM injection_records r
-               WHERE r.plan_id = p.id AND r.status = 'completed'
-               ORDER BY r.completed_at DESC LIMIT 1) AS last_completed_side
+              materialized_through, p.created_at, p.updated_at
        FROM injection_plans p WHERE p.id = ? AND profile_id = ?`,
     )
     .bind(id, DEFAULT_PROFILE_ID)
@@ -302,7 +307,10 @@ async function getInjection(database: D1Database, id: string): Promise<Injection
   return row;
 }
 
-function serializeInjection(row: InjectionRow) {
+async function serializeInjection(database: D1Database, row: InjectionRow) {
+  const next = row.enabled === 1
+    ? (await getInjectionRotation(database, row, new Date())).nextUpcoming()
+    : null;
   return {
     id: row.id,
     name: row.name,
@@ -315,9 +323,8 @@ function serializeInjection(row: InjectionRow) {
     timezone: row.timezone,
     intervalDays: row.interval_days,
     firstSide: row.first_side,
-    nextSide: row.last_completed_side
-      ? row.last_completed_side === "left" ? "right" : "left"
-      : row.first_side,
+    nextSide: next?.side ?? null,
+    nextScheduledDate: next?.date ?? null,
     enabled: row.enabled === 1,
     version: row.version,
     materializedThrough: row.materialized_through,
@@ -341,6 +348,36 @@ async function rematerializeAfterRecordChange(
     .bind(now.toISOString(), injectionId, DEFAULT_PROFILE_ID)
     .run();
   await regenerateInjectionJobs(database, injectionId, now, getConfig(env));
+}
+
+async function getInjectionRecord(database: D1Database, planId: string, recordId: string): Promise<InjectionRecordRow> {
+  const record = await database.prepare("SELECT * FROM injection_records WHERE id = ? AND plan_id = ?")
+    .bind(recordId, planId).first<InjectionRecordRow>();
+  if (!record) throw notFound("注射记录");
+  return record;
+}
+
+function validateInjectionRecord(plan: InjectionSchedule, input: z.infer<typeof injectionRecordInput>, now: Date): void {
+  if (input.status === "completed" && Date.parse(input.completedAt!) > now.getTime()) {
+    throw new AppError(400, "FUTURE_COMPLETION_TIME", "实际完成时间不能晚于当前时间");
+  }
+  if (input.status !== "completed" && !isInjectionPlanDate(plan, input.scheduledDate)) {
+    throw new AppError(400, "INVALID_INJECTION_DATE", "跳过或改期时，原日期必须在注射计划内");
+  }
+  if (input.status === "rescheduled" && input.rescheduledTo === input.scheduledDate) {
+    throw new AppError(400, "UNCHANGED_INJECTION_DATE", "改期日期不能和原计划日期相同");
+  }
+}
+
+function injectionRecordValues(input: z.infer<typeof injectionRecordInput>) {
+  return [
+    input.scheduledDate,
+    input.status,
+    input.status === "completed" ? new Date(input.completedAt!).toISOString() : null,
+    input.status === "completed" ? input.actualSide : null,
+    input.status === "rescheduled" ? input.rescheduledTo : null,
+    input.notes,
+  ] as const;
 }
 
 function serializeInjectionRecord(row: InjectionRecordRow) {

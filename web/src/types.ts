@@ -75,7 +75,8 @@ export interface Injection {
   timezone: string;
   intervalDays: number;
   firstSide: InjectionSide;
-  nextSide: InjectionSide;
+  nextSide: InjectionSide | null;
+  nextScheduledDate: string | null;
   enabled: boolean;
   version: number;
   materializedThrough: string | null;
@@ -220,6 +221,7 @@ export interface Delivery {
   scheduled_at: string;
   title: string;
   job_status: TimelineJob["status"];
+  can_retry: 0 | 1;
   attempts: number;
 }
 

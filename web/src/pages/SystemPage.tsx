@@ -2,6 +2,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Activity, BellRing, CheckCircle2, Clock3, FileJson, FileUp, RefreshCw, RotateCcw, Server, Table2, TriangleAlert } from "lucide-react";
 import { useRef, useState } from "react";
 import { api, downloadApiFile, jsonBody } from "../api";
+import { LogoutButton } from "../components/LogoutButton";
 import { Modal } from "../components/Modal";
 import { PageHeader } from "../components/PageHeader";
 import { EmptyState, ErrorNotice, LoadingView } from "../components/StateViews";
@@ -38,6 +39,7 @@ export function SystemPage() {
   const validateRestore = useMutation({
     mutationFn: async (file: File): Promise<RestoreCandidate> => {
       if (!file.name.toLowerCase().endsWith(".json")) throw new Error("请选择 JSON 备份文件");
+      if (file.size > 10_000_000) throw new Error("文件超过 10 MB，请使用 Cloudflare D1 备份恢复");
       const text = await file.text();
       let document: unknown;
       try {
@@ -64,12 +66,12 @@ export function SystemPage() {
       await queryClient.invalidateQueries();
     },
   });
-  const retryableJobIds = new Set(
+  const retryableDeliveryIds = new Set(
     deliveries.data
       ?.filter((delivery, index, all) =>
-        delivery.job_status === "failed" &&
+        delivery.can_retry === 1 &&
         all.findIndex((candidate) => candidate.job_id === delivery.job_id) === index)
-      .map((delivery) => delivery.job_id),
+      .map((delivery) => delivery.id),
   );
 
   return (
@@ -150,7 +152,7 @@ export function SystemPage() {
               <div><strong>{delivery.title}</strong><span>{formatDateTime(delivery.attempted_at)}</span></div>
               <span className={delivery.success ? "delivery-result success" : "delivery-result failed"}>
                 <span>{delivery.success ? "成功" : delivery.error_code || "失败"}</span>
-                {retryableJobIds.has(delivery.job_id) && (
+                {retryableDeliveryIds.has(delivery.id) && (
                   <button
                     className="text-button"
                     onClick={() => retryJob.mutate(delivery.job_id)}
@@ -165,6 +167,7 @@ export function SystemPage() {
           ))}
         </div>
       </section>
+      <LogoutButton className="mobile-logout" />
       {restoreCandidate && (
         <RestorePreviewModal
           candidate={restoreCandidate}
@@ -184,6 +187,7 @@ interface BackupPreview {
   timezone: string;
   incoming: Record<string, number>;
   existing: Record<string, number>;
+  queue: { pending: number; excluded: number };
   warnings: string[];
 }
 
@@ -236,6 +240,7 @@ function RestorePreviewModal({ candidate, pending, onClose, onRestore }: {
         <div className="restore-table-header" role="row"><span role="columnheader">数据</span><span role="columnheader">当前</span><span role="columnheader">恢复后</span></div>
         {rows.map((row) => <div role="row" key={row.key}><strong role="cell">{row.label}</strong><span role="cell">{row.existing}</span><span role="cell">{row.incoming}</span></div>)}
       </div>
+      <p className="restore-queue-summary">预计继续排队 {candidate.preview.queue.pending} 条，排除 {candidate.preview.queue.excluded} 条。恢复时会按当时的时间重新判断。</p>
       <ul className="restore-warnings">{candidate.preview.warnings.map((warning) => <li key={warning}>{warning}</li>)}</ul>
       <div className="form-actions">
         <button type="button" className="secondary-button" onClick={onClose} disabled={pending}>取消</button>

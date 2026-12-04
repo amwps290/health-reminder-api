@@ -20,7 +20,7 @@ export function App() {
   });
 
   if (session.isPending) return <LoadingView label="正在检查登录状态" />;
-  if (session.error instanceof ApiError && session.error.status === 401) return <LoginPage />;
+  if (session.data?.authenticated === false || (session.error instanceof ApiError && session.error.status === 401)) return <LoginPage />;
   if (session.isError) return <LoginPage connectionError />;
 
   return (

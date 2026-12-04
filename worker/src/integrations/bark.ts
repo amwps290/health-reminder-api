@@ -26,6 +26,8 @@ export interface NotificationChannel {
 type BarkLogger = Pick<Console, "log" | "error">;
 type BarkFetcher = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
 
+const BARK_TIMEOUT_MS = 8_000;
+
 interface BarkStyle {
   sound: string;
   iconFile: string;
@@ -49,12 +51,13 @@ const defaultBarkFetcher: BarkFetcher = (input, init) => fetch(input, init);
 export async function sendBarkTest(env: Env, message: BarkMessage): Promise<BarkResult> {
   const result = await new BarkChannel(env).send(message);
   if (!result.success) {
-    const networkFailure = result.errorCode === "BARK_NETWORK_ERROR";
-    const message = networkFailure
-      ? "无法连接 Bark 服务，请检查网络或代理配置"
-      : result.providerMessage
-        ? `Bark 推送失败：${result.providerMessage}`
-        : "Bark 拒绝了测试通知";
+    const message = result.errorCode === "BARK_TIMEOUT"
+      ? "Bark 推送请求超时，请检查服务状态"
+      : result.errorCode === "BARK_NETWORK_ERROR"
+        ? "无法连接 Bark 服务，请检查网络或代理配置"
+        : result.errorCode === "BARK_INVALID_RESPONSE"
+          ? "Bark 返回的内容无法确认推送成功，请检查服务地址和代理"
+          : "Bark 拒绝了测试通知";
     throw new AppError(
       502,
       result.errorCode || "BARK_TEST_FAILED",
@@ -105,7 +108,7 @@ export class BarkChannel implements NotificationChannel {
 
     const requestLog = {
       pushId,
-      endpoint,
+      endpoint: `${new URL(endpoint).origin}/push`,
       method: "POST",
       authConfigured: Boolean(username || password),
       group: message.group,
@@ -119,11 +122,14 @@ export class BarkChannel implements NotificationChannel {
       this.logger.log(JSON.stringify({ event: "bark_push_started", ...requestLog }));
     }
 
+    const signal = AbortSignal.timeout(BARK_TIMEOUT_MS);
     let response: Response;
     try {
       response = await this.fetcher(endpoint, {
         method: "POST",
         headers,
+        signal,
+        redirect: "error",
         body: JSON.stringify({
           device_key: deviceKey,
           title: message.title,
@@ -134,76 +140,48 @@ export class BarkChannel implements NotificationChannel {
           icon,
         }),
       });
-    } catch (error) {
-      this.logFailure({
-        ...requestLog,
-        phase: "network",
-        durationMs: Date.now() - startedAt,
-        errorCode: "BARK_NETWORK_ERROR",
-        errorName: error instanceof Error ? error.name : "UnknownError",
-        errorMessage: getErrorMessage(error),
-      });
-      return {
-        success: false,
-        httpStatus: null,
-        providerCode: null,
-        providerMessage: null,
-        errorCode: "BARK_NETWORK_ERROR",
-      };
+    } catch {
+      const errorCode = signal.aborted ? "BARK_TIMEOUT" : "BARK_NETWORK_ERROR";
+      this.logFailure({ ...requestLog, phase: "network", durationMs: Date.now() - startedAt, errorCode });
+      return { success: false, httpStatus: null, providerCode: null, providerMessage: null, errorCode };
     }
 
-    let responseBody: Awaited<ReturnType<typeof readResponse>>;
+    let payload: unknown;
     try {
-      responseBody = await readResponse(response);
-    } catch (error) {
-      this.logFailure({
-        ...requestLog,
-        phase: "response_read",
-        durationMs: Date.now() - startedAt,
-        httpStatus: response.status,
-        responseCfRay: response.headers.get("CF-Ray"),
-        errorCode: "BARK_RESPONSE_READ_ERROR",
-        errorName: error instanceof Error ? error.name : "UnknownError",
-        errorMessage: getErrorMessage(error),
-      });
-      return {
-        success: false,
-        httpStatus: response.status,
-        providerCode: null,
-        providerMessage: null,
-        errorCode: "BARK_RESPONSE_READ_ERROR",
-      };
+      payload = await response.json();
+    } catch {
+      if (signal.aborted) {
+        const errorCode = "BARK_TIMEOUT";
+        this.logFailure({ ...requestLog, phase: "response", httpStatus: response.status, errorCode });
+        return { success: false, httpStatus: response.status, providerCode: null, providerMessage: null, errorCode };
+      }
     }
 
-    const { payload, text } = responseBody;
-    const providerCode = typeof payload?.code === "number" ? payload.code : null;
-    const providerMessage = typeof payload?.message === "string"
-      ? payload.message
-      : text || null;
-    const success = response.ok && (providerCode === null || providerCode === 200);
+    const code = payload && typeof payload === "object" && "code" in payload ? payload.code : null;
+    const providerCode = typeof code === "number" ? code : null;
+    const success = response.ok && providerCode === 200;
+    const errorCode = success ? null : response.ok && providerCode === null
+      ? "BARK_INVALID_RESPONSE" : `BARK_REJECTED_${response.status}`;
     const responseLog = {
       ...requestLog,
       phase: "response",
       durationMs: Date.now() - startedAt,
       httpStatus: response.status,
-      responseContentType: response.headers.get("Content-Type"),
-      responseCfRay: response.headers.get("CF-Ray"),
       providerCode,
-      providerMessage: truncateForLog(providerMessage),
     };
     if (success) {
       if (isDebugEnabled(this.env.BARK_DEBUG)) {
         this.logger.log(JSON.stringify({ event: "bark_push_succeeded", ...responseLog }));
       }
     } else {
-      this.logFailure({ ...responseLog, errorCode: `BARK_REJECTED_${response.status}` });
+      this.logFailure({ ...responseLog, errorCode });
     }
     return {
       success,
       httpStatus: response.status,
       providerCode,
-      providerMessage,
-      errorCode: success ? null : `BARK_REJECTED_${response.status}`,
+      providerMessage: null,
+      errorCode,
     };
   }
 
@@ -220,29 +198,4 @@ function buildIconUrl(baseUrl: string | undefined, iconFile: string | undefined)
 
 function isDebugEnabled(value: string | undefined): boolean {
   return ["1", "true", "yes", "on"].includes(value?.trim().toLowerCase() || "");
-}
-
-function getErrorMessage(error: unknown): string {
-  return truncateForLog(error instanceof Error ? error.message : String(error)) || "Unknown error";
-}
-
-function truncateForLog(value: string | null, maximumLength = 500): string | null {
-  if (!value) return null;
-  return value.length <= maximumLength ? value : `${value.slice(0, maximumLength)}...`;
-}
-
-async function readResponse(response: Response): Promise<{
-  payload: Record<string, unknown> | null;
-  text: string;
-}> {
-  const text = await response.text();
-  try {
-    const body = JSON.parse(text) as unknown;
-    return {
-      payload: body && typeof body === "object" ? (body as Record<string, unknown>) : null,
-      text,
-    };
-  } catch {
-    return { payload: null, text: text.trim() };
-  }
 }

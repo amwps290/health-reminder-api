@@ -9,7 +9,11 @@ import {
   localDateTimeToInstant,
 } from "../core/time";
 import { DEFAULT_PROFILE_ID, DEFAULT_TARGET_ID, type AppConfig } from "../core/types";
+import { getInjectionRotation, type InjectionSchedule, type InjectionSide } from "./injection-rotation";
+import { afterRestoreFloor, currentNotificationSource } from "./job-eligibility";
 import { eventMessage, injectionMessage, medicationMessage } from "./messages";
+
+export const INJECTION_ROTATION_REPAIR_KEY = "injection_rotation_queue_v1";
 
 interface MedicationScheduleRow {
   schedule_id: string;
@@ -48,29 +52,15 @@ interface EventReminderRow {
   remind_at: string;
 }
 
-interface InjectionPlanRow {
+interface InjectionPlanRow extends InjectionSchedule {
   id: string;
   name: string;
   dose: string;
   site: string;
   instructions: string;
-  start_date: string;
-  end_date: string | null;
-  local_time: string;
-  timezone: string;
-  interval_days: number;
-  first_side: "left" | "right";
   enabled: number;
   version: number;
   materialized_through: string | null;
-}
-
-interface InjectionRecordRow {
-  scheduled_date: string;
-  status: "completed" | "skipped" | "rescheduled";
-  completed_at: string | null;
-  actual_side: "left" | "right" | null;
-  rescheduled_to: string | null;
 }
 
 interface JobDraft {
@@ -83,7 +73,10 @@ interface JobDraft {
   title: string;
   body: string;
   groupName: string;
+  injectionDay?: [start: string, end: string];
 }
+
+type MaterializationFailure = (source: "medication" | "injection", id: string, error: unknown) => void;
 
 export async function regenerateMedicationJobs(
   database: D1Database,
@@ -99,13 +92,13 @@ export async function regenerateMedicationJobs(
       .prepare(
         `UPDATE notification_jobs
          SET status = 'canceled', updated_at = ?
-         WHERE source_type = 'medication' AND source_id = ?
-           AND status IN ('pending', 'processing', 'retry')`,
+         WHERE source_type = 'medication' AND source_id = ? AND source_version < ?
+           AND status IN ('pending', 'retry')`,
       )
-      .bind(now.toISOString(), schedule.schedule_id),
+      .bind(now.toISOString(), schedule.schedule_id, schedule.version),
     database
-      .prepare("UPDATE medication_schedules SET materialized_through = NULL WHERE id = ?")
-      .bind(schedule.schedule_id),
+      .prepare("UPDATE medication_schedules SET materialized_through = NULL WHERE id = ? AND version = ?")
+      .bind(schedule.schedule_id, schedule.version),
   ]);
 
   schedule.materialized_through = null;
@@ -116,6 +109,7 @@ export async function topUpMedicationJobs(
   database: D1Database,
   now: Date,
   config: AppConfig,
+  onFailure?: MaterializationFailure,
 ): Promise<number> {
   const { results } = await database
     .prepare(
@@ -131,7 +125,12 @@ export async function topUpMedicationJobs(
 
   let count = 0;
   for (const schedule of results) {
-    count += await materializeMedicationSchedule(database, schedule, now, config);
+    try {
+      count += await materializeMedicationSchedule(database, schedule, now, config);
+    } catch (error) {
+      if (!onFailure) throw error;
+      onFailure("medication", schedule.schedule_id, error);
+    }
   }
   return count;
 }
@@ -154,9 +153,9 @@ export async function regenerateEventJobs(
     .prepare(
       `UPDATE notification_jobs SET status = 'canceled', updated_at = ?
        WHERE source_type = 'event' AND source_id = ?
-         AND status IN ('pending', 'processing', 'retry')`,
+         AND source_version < ? AND status IN ('pending', 'retry')`,
     )
-    .bind(now.toISOString(), event.id)
+    .bind(now.toISOString(), event.id, event.version)
     .run();
 
   const { results: reminders } = await database
@@ -183,13 +182,13 @@ export async function regenerateInjectionJobs(
       .prepare(
         `UPDATE notification_jobs
          SET status = 'canceled', updated_at = ?
-         WHERE source_type = 'injection' AND source_id = ?
-           AND status IN ('pending', 'processing', 'retry')`,
+         WHERE source_type = 'injection' AND source_id = ? AND source_version < ?
+           AND status IN ('pending', 'retry')`,
       )
-      .bind(now.toISOString(), plan.id),
+      .bind(now.toISOString(), plan.id, plan.version),
     database
-      .prepare("UPDATE injection_plans SET materialized_through = NULL WHERE id = ?")
-      .bind(plan.id),
+      .prepare("UPDATE injection_plans SET materialized_through = NULL WHERE id = ? AND version = ?")
+      .bind(plan.id, plan.version),
   ]);
 
   plan.materialized_through = null;
@@ -202,14 +201,8 @@ export async function regenerateInjectionJobs(
       event: "injection_regenerate_failed",
       injectionId,
       errorCode: error instanceof Error ? error.name : "UNKNOWN_ERROR",
-      errorMessage: error instanceof Error ? error.message : "",
     }));
-    // Set materialized_through to today so the next topUp can recover
-    const today = dateInTimeZone(now, plan.timezone);
-    await database
-      .prepare("UPDATE injection_plans SET materialized_through = ?, updated_at = ? WHERE id = ?")
-      .bind(today, now.toISOString(), plan.id)
-      .run();
+    // Leave the marker reset so the next scheduler run can retry the same dates.
     throw error;
   }
 }
@@ -218,6 +211,7 @@ export async function topUpInjectionJobs(
   database: D1Database,
   now: Date,
   config: AppConfig,
+  onFailure?: MaterializationFailure,
 ): Promise<number> {
   const { results } = await database
     .prepare(
@@ -227,9 +221,22 @@ export async function topUpInjectionJobs(
     )
     .all<InjectionPlanRow>();
 
+  const repaired = await database.prepare("SELECT value FROM maintenance_state WHERE key = ?")
+    .bind(INJECTION_ROTATION_REPAIR_KEY).first();
   let count = 0;
+  let failed = false;
   for (const plan of results) {
-    count += await materializeInjectionPlan(database, plan, now, config);
+    try {
+      count += await materializeInjectionPlan(database, plan, now, config, !repaired);
+    } catch (error) {
+      failed = true;
+      if (!onFailure) throw error;
+      onFailure("injection", plan.id, error);
+    }
+  }
+  if (!repaired && !failed) {
+    await database.prepare("INSERT OR IGNORE INTO maintenance_state (key, value, updated_at) VALUES (?, 'done', ?)")
+      .bind(INJECTION_ROTATION_REPAIR_KEY, now.toISOString()).run();
   }
   return count;
 }
@@ -252,7 +259,7 @@ async function materializeMedicationSchedule(
     const marker = schedule.end_date && compareDates(schedule.end_date, horizon) < 0
       ? schedule.end_date
       : horizon;
-    await updateMaterializedThrough(database, schedule.schedule_id, marker, now);
+    await updateMaterializedThrough(database, schedule, marker, now);
     return 0;
   }
 
@@ -271,7 +278,7 @@ async function materializeMedicationSchedule(
   }
 
   const inserted = await insertJobs(database, jobs, now);
-  await updateMaterializedThrough(database, schedule.schedule_id, through, now);
+  await updateMaterializedThrough(database, schedule, through, now);
   return inserted;
 }
 
@@ -280,71 +287,48 @@ async function materializeInjectionPlan(
   plan: InjectionPlanRow,
   now: Date,
   config: AppConfig,
+  repairQueue = false,
 ): Promise<number> {
   const today = dateInTimeZone(now, plan.timezone);
-  const horizon = addLocalDays(today, config.horizonDays);
-  const from = laterDate(
-    plan.start_date,
-    plan.materialized_through ? addLocalDays(plan.materialized_through, 1) : today,
-  );
-  const through = plan.end_date ? earlierDate(horizon, plan.end_date) : horizon;
+  const through = addLocalDays(today, config.horizonDays);
+  const from = plan.materialized_through ? addLocalDays(plan.materialized_through, 1) : today;
+  if (from > through && !repairQueue) return 0;
 
-  if (compareDates(from, through) > 0) {
-    const marker = plan.end_date && compareDates(plan.end_date, horizon) < 0
-      ? plan.end_date
-      : horizon;
-    await updateInjectionMaterializedThrough(database, plan.id, marker, now);
-    return 0;
-  }
-
-  const { results: records } = await database
-    .prepare(
-      `SELECT scheduled_date, status, completed_at, actual_side, rescheduled_to
-       FROM injection_records WHERE plan_id = ? ORDER BY scheduled_date`,
-    )
-    .bind(plan.id)
-    .all<InjectionRecordRow>();
-  const recordsByDate = new Map(records.map((record) => [record.scheduled_date, record]));
-  const lastCompleted = records
-    .filter((record) => record.status === "completed" && record.actual_side && record.completed_at
-      && Date.parse(record.completed_at) <= now.getTime())
-    .sort((left, right) => Date.parse(right.completed_at!) - Date.parse(left.completed_at!))[0];
-  const nextSide: "left" | "right" = lastCompleted?.actual_side
-    ? oppositeSide(lastCompleted.actual_side)
-    : plan.first_side;
-  const occurrences: Array<{ scheduledDate: string; effectiveDate: string }> = [];
-  for (const date of eachLocalDate(from, through)) {
-    const elapsedDays = differenceInLocalDays(plan.start_date, date);
-    if (elapsedDays < 0 || elapsedDays % plan.interval_days !== 0) continue;
-    const record = recordsByDate.get(date);
-    if (record?.status === "completed" || record?.status === "skipped") continue;
-    occurrences.push({
-      scheduledDate: date,
-      effectiveDate: record?.status === "rescheduled" && record.rescheduled_to
-        ? record.rescheduled_to
-        : date,
-    });
-  }
-  for (const record of records) {
-    if (record.status !== "rescheduled" || !record.rescheduled_to) continue;
-    if (compareDates(record.scheduled_date, from) >= 0) continue;
-    if (compareDates(record.rescheduled_to, today) < 0 || compareDates(record.rescheduled_to, horizon) > 0) continue;
-    occurrences.push({ scheduledDate: record.scheduled_date, effectiveDate: record.rescheduled_to });
-  }
-  occurrences.sort((left, right) => compareDates(left.effectiveDate, right.effectiveDate));
+  const rotation = await getInjectionRotation(database, plan, now);
+  if (repairQueue) await repairInjectionQueue(database, plan, rotation, now);
+  if (from > through) return 0;
 
   const jobs: JobDraft[] = [];
-  for (const [index, occurrence] of occurrences.entries()) {
-    const scheduledAt = localDateTimeToInstant(occurrence.effectiveDate, plan.local_time, plan.timezone);
-    // Sides alternate across upcoming occurrences once a real completion anchors
-    // the sequence; skipped dates are excluded so they do not consume a side.
-    const side = lastCompleted && index % 2 === 1 ? oppositeSide(nextSide) : nextSide;
-    jobs.push(createInjectionJob(plan, scheduledAt, side));
+  for (let date = rotation.nextDate(from); date && date <= through; date = rotation.nextDate(addLocalDays(date, 1))) {
+    jobs.push(createInjectionJob(plan, date, rotation.sideOn(date)));
   }
-
   const inserted = await insertJobs(database, jobs, now);
-  await updateInjectionMaterializedThrough(database, plan.id, through, now);
+  await updateInjectionMaterializedThrough(database, plan, through, now);
   return inserted;
+}
+
+async function repairInjectionQueue(
+  database: D1Database,
+  plan: InjectionPlanRow,
+  rotation: Awaited<ReturnType<typeof getInjectionRotation>>,
+  now: Date,
+): Promise<void> {
+  const { results } = await database.prepare(
+    `SELECT id, scheduled_at, body FROM notification_jobs
+     WHERE source_type = 'injection' AND source_id = ? AND source_version = ? AND status IN ('pending', 'retry', 'failed')`,
+  ).bind(plan.id, plan.version).all<{ id: string; scheduled_at: string; body: string }>();
+  const updates = results.flatMap((job) => {
+    const date = dateInTimeZone(new Date(job.scheduled_at), plan.timezone);
+    if (!rotation.hasDate(date)) return [];
+    const body = injectionMessage(plan, rotation.sideOn(date)).body;
+    if (job.body === body) return [];
+    return [database.prepare(
+      `UPDATE notification_jobs SET body = ?, updated_at = ? WHERE id = ? AND status IN ('pending', 'retry', 'failed')`,
+    ).bind(body, now.toISOString(), job.id)];
+  });
+  for (let offset = 0; offset < updates.length; offset += 75) {
+    await database.batch(updates.slice(offset, offset + 75));
+  }
 }
 
 async function getInjectionPlan(
@@ -434,16 +418,8 @@ function createEventJob(event: EventRow, remindAt: string): JobDraft {
   };
 }
 
-function oppositeSide(side: "left" | "right"): "left" | "right" {
-  return side === "left" ? "right" : "left";
-}
-
-function createInjectionJob(
-  plan: InjectionPlanRow,
-  scheduledAt: Date,
-  side: "left" | "right",
-): JobDraft {
-  const iso = scheduledAt.toISOString();
+function createInjectionJob(plan: InjectionPlanRow, date: string, side: InjectionSide): JobDraft {
+  const iso = localDateTimeToInstant(date, plan.local_time, plan.timezone).toISOString();
   const message = injectionMessage(plan, side);
   return {
     id: crypto.randomUUID(),
@@ -455,6 +431,10 @@ function createInjectionJob(
     title: message.title,
     body: message.body,
     groupName: message.group,
+    injectionDay: [
+      localDateTimeToInstant(date, "00:00", plan.timezone).toISOString(),
+      localDateTimeToInstant(addLocalDays(date, 1), "00:00", plan.timezone).toISOString(),
+    ],
   };
 }
 
@@ -472,7 +452,17 @@ async function insertJobs(database: D1Database, jobs: JobDraft[], now: Date): Pr
                id, profile_id, target_id, source_type, source_id, source_version,
                dedupe_key, scheduled_at, title, body, group_name, urgency,
                status, attempts, created_at, updated_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'timeSensitive', 'pending', 0, ?, ?)
+             ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'timeSensitive', 'pending', 0, ?, ?
+             FROM (SELECT ? AS source_type, ? AS source_id, ? AS source_version, ? AS profile_id,
+                          ? AS scheduled_at, ? AS target_id) draft
+             WHERE ${afterRestoreFloor("draft.scheduled_at")} AND ${currentNotificationSource("draft")}
+               AND NOT EXISTS (
+                 SELECT 1 FROM notification_jobs WHERE source_type = draft.source_type AND source_id = draft.source_id
+                   AND target_id = draft.target_id AND (status = 'sent'
+                     OR (status = 'processing' AND scheduled_at != draft.scheduled_at)
+                     OR (source_version = draft.source_version AND status IN ('pending', 'retry', 'processing')))
+                   AND ${job.injectionDay ? 'scheduled_at >= ? AND scheduled_at < ?' : 'scheduled_at = draft.scheduled_at'}
+               )
              ON CONFLICT(dedupe_key) DO NOTHING`,
           )
           .bind(
@@ -489,6 +479,8 @@ async function insertJobs(database: D1Database, jobs: JobDraft[], now: Date): Pr
             job.groupName,
             timestamp,
             timestamp,
+            job.sourceType, job.sourceId, job.sourceVersion, DEFAULT_PROFILE_ID, job.scheduledAt, DEFAULT_TARGET_ID,
+            ...(job.injectionDay ?? []),
           ),
       ),
     );
@@ -499,24 +491,28 @@ async function insertJobs(database: D1Database, jobs: JobDraft[], now: Date): Pr
 
 async function updateMaterializedThrough(
   database: D1Database,
-  scheduleId: string,
+  schedule: MedicationScheduleRow,
   through: string,
   now: Date,
 ): Promise<void> {
   await database
-    .prepare("UPDATE medication_schedules SET materialized_through = ?, updated_at = ? WHERE id = ?")
-    .bind(through, now.toISOString(), scheduleId)
+    .prepare(`UPDATE medication_schedules SET materialized_through = ?, updated_at = ?
+              WHERE id = ? AND version = ? AND (materialized_through IS NULL OR materialized_through < ?)`)
+    .bind(through, now.toISOString(), schedule.schedule_id, schedule.version, through)
     .run();
 }
 
 async function updateInjectionMaterializedThrough(
   database: D1Database,
-  injectionId: string,
+  plan: InjectionPlanRow,
   through: string,
   now: Date,
 ): Promise<void> {
   await database
-    .prepare("UPDATE injection_plans SET materialized_through = ?, updated_at = ? WHERE id = ?")
-    .bind(through, now.toISOString(), injectionId)
+    .prepare(
+      `UPDATE injection_plans SET materialized_through = ?, updated_at = ?
+       WHERE id = ? AND version = ? AND (materialized_through IS NULL OR materialized_through < ?)`,
+    )
+    .bind(through, now.toISOString(), plan.id, plan.version, through)
     .run();
 }

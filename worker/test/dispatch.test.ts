@@ -46,6 +46,10 @@ describe("notification dispatch", () => {
 
 async function insertDueJob(id: string, now: Date): Promise<void> {
   const scheduledAt = new Date(now.getTime() - 60_000).toISOString();
+  await env.DB.prepare(
+    `INSERT INTO events (id, profile_id, event_type, title, event_at, timezone, created_at, updated_at)
+     VALUES (?, ?, 'checkup', '测试事项', ?, 'Asia/Shanghai', ?, ?)`,
+  ).bind(id, DEFAULT_PROFILE_ID, scheduledAt, now.toISOString(), now.toISOString()).run();
   await env.DB
     .prepare(
       `INSERT INTO notification_jobs (

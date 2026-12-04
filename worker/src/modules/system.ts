@@ -5,6 +5,10 @@ import { getPaginationLimit, parseJson } from "../core/http";
 import { isInstantString } from "../core/time";
 import { DEFAULT_PROFILE_ID, type AppContext, getConfig } from "../core/types";
 import { sendBarkTest } from "../integrations/bark";
+import { afterRestoreFloor, currentNotificationSource, noOtherSentJob } from "../scheduler/job-eligibility";
+
+const retryableJob = `j.status = 'failed' AND ${currentNotificationSource("j")}
+  AND ${afterRestoreFloor("j.scheduled_at")} AND ${noOtherSentJob("j")}`;
 
 const testNotificationInput = z.object({
   title: z.string().trim().min(1).max(120).default("健康提醒测试"),
@@ -42,15 +46,15 @@ systemRoutes.get("/system/status", async (context) => {
       `SELECT
          SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) AS pending,
          SUM(CASE WHEN status = 'retry' THEN 1 ELSE 0 END) AS retrying,
-         SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed,
+         SUM(CASE WHEN ${retryableJob} THEN 1 ELSE 0 END) AS failed,
          SUM(CASE
            WHEN status = 'pending' AND scheduled_at < ? THEN 1
            WHEN status = 'retry' AND next_attempt_at < ? THEN 1
            ELSE 0
          END) AS overdue
-       FROM notification_jobs`,
+       FROM notification_jobs j WHERE j.profile_id = ?`,
     )
-    .bind(nowIso, nowIso)
+    .bind(nowIso, nowIso, DEFAULT_PROFILE_ID)
     .first<{
       pending: number | null;
       retrying: number | null;
@@ -86,7 +90,9 @@ systemRoutes.get("/system/status", async (context) => {
     lastSuccessfulTest?.value || null,
     now,
   );
-  const health = getOverallHealth(scheduler.state, bark.state, jobs);
+  const health = lastRun?.error_code === "MATERIALIZATION_FAILED" && scheduler.state === "failed" && barkConfigured
+    ? { status: "attention", message: "部分计划未能生成提醒，请检查计划配置；其他已到期任务仍会处理" }
+    : getOverallHealth(scheduler.state, bark.state, jobs);
 
   return context.json({
     data: {
@@ -125,15 +131,15 @@ systemRoutes.post("/notification-jobs/:id/retry", async (context) => {
   const retryAt = new Date().toISOString();
   const result = await context.env.DB
     .prepare(
-      `UPDATE notification_jobs
+      `UPDATE notification_jobs AS j
        SET status = 'retry', attempts = 0, next_attempt_at = ?,
            claim_token = NULL, claimed_at = NULL, last_error = NULL, updated_at = ?
-       WHERE id = ? AND profile_id = ? AND status = 'failed'`,
+       WHERE j.id = ? AND j.profile_id = ? AND ${retryableJob}`,
     )
     .bind(retryAt, retryAt, id, DEFAULT_PROFILE_ID)
     .run();
   if (!result.meta.changes) {
-    throw conflict("通知任务状态已改变，请刷新后重试");
+    throw conflict("该提醒已失效、已发送，或任务状态已改变，请刷新后查看");
   }
 
   return context.json({
@@ -183,11 +189,11 @@ systemRoutes.get("/timeline", async (context) => {
          ON j.source_type = 'medication' AND s.id = j.source_id
        LEFT JOIN medication_records r
          ON r.schedule_id = j.source_id AND r.scheduled_at = j.scheduled_at
-       WHERE j.scheduled_at BETWEEN ? AND ?
-       ORDER BY j.scheduled_at
+       WHERE j.profile_id = ? AND j.status != 'canceled' AND j.scheduled_at BETWEEN ? AND ?
+       ORDER BY j.scheduled_at, j.id
        LIMIT 500`,
     )
-    .bind(now.toISOString(), from, to)
+    .bind(now.toISOString(), DEFAULT_PROFILE_ID, from, to)
     .all();
   return context.json({ data: results, meta: { from, to } });
 });
@@ -198,13 +204,14 @@ systemRoutes.get("/deliveries", async (context) => {
     .prepare(
       `SELECT d.id, d.job_id, d.attempted_at, d.success, d.http_status,
               d.provider_code, d.error_code, j.source_type, j.scheduled_at, j.title,
-              j.status AS job_status, j.attempts
+              j.status AS job_status, j.attempts, (${retryableJob}) AS can_retry
        FROM notification_deliveries d
        JOIN notification_jobs j ON j.id = d.job_id
+       WHERE j.profile_id = ?
        ORDER BY d.attempted_at DESC
        LIMIT ?`,
     )
-    .bind(limit)
+    .bind(DEFAULT_PROFILE_ID, limit)
     .all();
   return context.json({ data: results });
 });

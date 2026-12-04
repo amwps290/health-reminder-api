@@ -1,11 +1,10 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
 import {
   BellRing,
   CalendarDays,
   ClipboardList,
   HeartPulse,
   LayoutDashboard,
-  LogOut,
   Pill,
   Settings,
   Scale,
@@ -14,6 +13,7 @@ import {
 import { NavLink, Outlet } from "react-router-dom";
 import { api } from "../api";
 import type { SystemStatus } from "../types";
+import { LogoutButton } from "./LogoutButton";
 
 const navigation = [
   { to: "/", label: "今日", icon: LayoutDashboard, end: true },
@@ -26,15 +26,10 @@ const navigation = [
 ];
 
 export function AppLayout() {
-  const queryClient = useQueryClient();
   const systemStatus = useQuery({
     queryKey: ["system-status"],
     queryFn: () => api<SystemStatus>("/system/status"),
     refetchInterval: 60_000,
-  });
-  const logout = useMutation({
-    mutationFn: () => api("/auth/logout", { method: "POST" }),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["session"] }),
   });
   const health = getSidebarHealth(systemStatus.data, systemStatus.isError);
 
@@ -57,10 +52,7 @@ export function AppLayout() {
           <BellRing size={17} />
           <span>{health.label}</span>
         </NavLink>
-        <button className="nav-link logout-button" onClick={() => logout.mutate()} disabled={logout.isPending}>
-          <LogOut size={19} />
-          <span>退出</span>
-        </button>
+        <LogoutButton className="sidebar-logout" />
       </aside>
 
       <main className="main-content"><Outlet /></main>

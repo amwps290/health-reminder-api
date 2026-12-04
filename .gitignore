@@ -7,6 +7,8 @@ coverage/
 test-results/
 playwright-report/
 *.log
+health-reminder-backup-*.csv
+health-reminder-backup-*.json
 worker/wrangler.deploy.jsonc
 worker/.deploy-secrets.json
 .idea/

@@ -141,6 +141,10 @@ describe("system health and recovery", () => {
 
 async function insertFailedJob(id: string, now: string): Promise<void> {
   await env.DB.batch([
+    env.DB.prepare(
+      `INSERT INTO events (id, profile_id, event_type, title, event_at, timezone, created_at, updated_at)
+       VALUES (?, ?, 'checkup', '测试事项', ?, 'Asia/Shanghai', ?, ?)`,
+    ).bind(id, DEFAULT_PROFILE_ID, now, now, now),
     env.DB
       .prepare(
         `INSERT INTO notification_jobs (

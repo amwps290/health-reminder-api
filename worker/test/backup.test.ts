@@ -175,9 +175,7 @@ describe("backup export", () => {
 });
 
 async function request(path: string, init: RequestInit = {}): Promise<Response> {
-  return app.request(
-    `https://local.test${path}`,
-    { ...init, headers: { ...headers, ...Object.fromEntries(new Headers(init.headers)) } },
-    env as Env,
-  );
+  const merged = new Headers(headers);
+  new Headers(init.headers).forEach((value, name) => merged.set(name, value));
+  return app.request(`https://local.test${path}`, { ...init, headers: merged }, env as Env);
 }

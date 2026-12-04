@@ -1,5 +1,5 @@
 import { getConfig, type Env } from "../core/types";
-import { BarkChannel } from "../integrations/bark";
+import { BarkChannel, type NotificationChannel } from "../integrations/bark";
 import { dispatchDueJobs } from "./dispatch";
 import { topUpInjectionJobs, topUpMedicationJobs } from "./materialize";
 import { cleanupOldRecords, type RetentionSummary } from "./retention";
@@ -9,9 +9,14 @@ export interface SchedulerSummary {
   claimed: number;
   sent: number;
   failed: number;
+  materializationFailures: number;
 }
 
-export async function runScheduler(env: Env, now = new Date()): Promise<SchedulerSummary> {
+export async function runScheduler(
+  env: Env,
+  now = new Date(),
+  channel: NotificationChannel = new BarkChannel(env),
+): Promise<SchedulerSummary> {
   const runId = crypto.randomUUID();
   const startedAt = now.toISOString();
   await env.DB
@@ -24,15 +29,26 @@ export async function runScheduler(env: Env, now = new Date()): Promise<Schedule
 
   try {
     const config = getConfig(env);
-    const medicationJobs = await topUpMedicationJobs(env.DB, now, config);
-    const injectionJobs = await topUpInjectionJobs(env.DB, now, config);
-    const materialized = medicationJobs + injectionJobs;
-    const dispatched = await dispatchDueJobs(
-      env.DB,
-      new BarkChannel(env),
-      now,
-      config.maxDeliveryAttempts,
-    );
+    let materializationFailures = 0;
+    function materializationFailed(source: "medication" | "injection", sourceId: string | null, error: unknown) {
+      materializationFailures += 1;
+      console.error(JSON.stringify({
+        event: "materialization_failed", runId, source, sourceId,
+        errorCode: error instanceof Error ? error.name : "UNKNOWN_ERROR",
+      }));
+    }
+    let materialized = 0;
+    try {
+      materialized += await topUpMedicationJobs(env.DB, now, config, materializationFailed);
+    } catch (error) {
+      materializationFailed("medication", null, error);
+    }
+    try {
+      materialized += await topUpInjectionJobs(env.DB, now, config, materializationFailed);
+    } catch (error) {
+      materializationFailed("injection", null, error);
+    }
+    const dispatched = await dispatchDueJobs(env.DB, channel, now, config.maxDeliveryAttempts);
     let retention: RetentionSummary | null = null;
     try {
       retention = await cleanupOldRecords(env.DB, now, config);
@@ -48,7 +64,7 @@ export async function runScheduler(env: Env, now = new Date()): Promise<Schedule
       .prepare(
         `UPDATE scheduler_runs
          SET finished_at = ?, materialized_count = ?, claimed_count = ?,
-             sent_count = ?, failed_count = ?, outcome = 'success'
+             sent_count = ?, failed_count = ?, outcome = ?, error_code = ?
          WHERE id = ?`,
       )
       .bind(
@@ -57,6 +73,8 @@ export async function runScheduler(env: Env, now = new Date()): Promise<Schedule
         dispatched.claimed,
         dispatched.sent,
         dispatched.failed,
+        materializationFailures ? "failed" : "success",
+        materializationFailures ? "MATERIALIZATION_FAILED" : null,
         runId,
       )
       .run();
@@ -65,10 +83,11 @@ export async function runScheduler(env: Env, now = new Date()): Promise<Schedule
       event: "scheduler_complete",
       runId,
       materialized,
+      materializationFailures,
       retention,
       ...dispatched,
     }));
-    return { materialized, ...dispatched };
+    return { materialized, materializationFailures, ...dispatched };
   } catch (error) {
     const errorCode = error instanceof Error ? error.name : "UNKNOWN_ERROR";
     await env.DB

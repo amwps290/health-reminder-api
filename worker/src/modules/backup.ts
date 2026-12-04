@@ -1,11 +1,18 @@
 import { Hono } from "hono";
 import { AppError } from "../core/errors";
 import type { AppContext } from "../core/types";
-import { getConfig } from "../core/types";
+import { DEFAULT_PROFILE_ID, DEFAULT_TARGET_ID, getConfig } from "../core/types";
+import { isDateString, isInstantString, isTimeString } from "../core/time";
+import { afterRestoreFloor, currentNotificationSource, noOtherSentJob, RESTORED_QUEUE_FLOOR_KEY } from "../scheduler/job-eligibility";
+import { INJECTION_ROTATION_REPAIR_KEY } from "../scheduler/materialize";
 
 const BACKUP_FORMAT = "health-reminder-backup";
 const BACKUP_VERSION = 4;
-const MAX_BACKUP_BYTES = 5_000_000;
+const MAX_BACKUP_BYTES = 10_000_000;
+const RESTORE_ENVELOPE_BYTES = 1024;
+const RESTORE_CHUNK_BYTES = 128_000;
+const encoder = new TextEncoder();
+const QUEUED_STATUSES = new Set<DatabaseValue>(["pending", "retry", "processing"]);
 
 type DatabaseValue = string | number | null;
 type BackupRow = Record<string, DatabaseValue>;
@@ -73,7 +80,9 @@ backupRoutes.get("/export", async (context) => {
   context.header("Content-Disposition", `attachment; filename="health-reminder-backup-${fileDate}.${isCsv ? "csv" : "json"}"`);
   context.header("Cache-Control", "no-store");
   context.header("X-Content-Type-Options", "nosniff");
-  return context.body(isCsv ? toCsv(data) : JSON.stringify(document, null, 2));
+  const body = isCsv ? toCsv(data) : JSON.stringify(document);
+  if (!isCsv) assertBackupSize(encoder.encode(body).byteLength);
+  return context.body(body);
 });
 
 backupRoutes.post("/validate", async (context) => {
@@ -83,28 +92,40 @@ backupRoutes.post("/validate", async (context) => {
 });
 
 backupRoutes.post("/restore", async (context) => {
-  const payload = await readJsonObject(context);
+  const payload = await readJsonObject(context, MAX_BACKUP_BYTES + RESTORE_ENVELOPE_BYTES);
   if (payload.confirm !== "RESTORE") {
     throw new AppError(400, "RESTORE_CONFIRMATION_REQUIRED", "恢复操作需要明确确认");
   }
+  assertBackupSize(encoder.encode(JSON.stringify(payload.backup)).byteLength);
   const document = normalizeDocument(payload.backup);
-  const preview = await validateBackup(context.env.DB, document);
-  const statements: D1PreparedStatement[] = [];
+  const now = new Date().toISOString();
+  const preview = await validateBackup(context.env.DB, document, now);
+  const database = context.env.DB;
+  const statements: D1PreparedStatement[] = [
+    database.prepare("DELETE FROM maintenance_state WHERE key = ?").bind(INJECTION_ROTATION_REPAIR_KEY),
+    database.prepare(`INSERT INTO maintenance_state (key, value, updated_at) VALUES (?, ?, ?)
+                      ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`)
+      .bind(RESTORED_QUEUE_FLOOR_KEY, now, now),
+  ];
   for (const definition of [...TABLES].reverse()) {
     statements.push(context.env.DB.prepare(`DELETE FROM ${definition.table}`));
   }
   for (const definition of TABLES) {
-    for (const row of document.data[definition.key] || []) {
-      const placeholders = definition.columns.map(() => "?").join(", ");
-      statements.push(
-        context.env.DB
-          .prepare(`INSERT INTO ${definition.table} (${definition.columns.join(", ")}) VALUES (${placeholders})`)
-          .bind(...definition.columns.map((column) => row[column] ?? null)),
-      );
-    }
+    statements.push(...insertBackupRows(database, definition, document.data[definition.key] || []));
   }
-  await context.env.DB.batch(statements);
-  return context.json({ data: { restoredAt: new Date().toISOString(), recordCounts: preview.incoming } });
+  statements.push(
+    database.prepare(
+      `UPDATE notification_jobs AS j
+       SET status = CASE WHEN ${afterRestoreFloor("j.scheduled_at")} AND ${currentNotificationSource("j")}
+                            AND ${noOtherSentJob("j")} THEN 'pending' ELSE 'canceled' END,
+           next_attempt_at = NULL, claim_token = NULL, claimed_at = NULL, updated_at = ?
+       WHERE status IN ('pending', 'retry', 'processing')`,
+    ).bind(now),
+    database.prepare("UPDATE medication_schedules SET materialized_through = NULL"),
+    database.prepare("UPDATE injection_plans SET materialized_through = NULL"),
+  );
+  await database.batch(statements);
+  return context.json({ data: { restoredAt: now, recordCounts: preview.incoming, queue: preview.queue } });
 });
 
 async function readBackupData(database: D1Database): Promise<BackupData> {
@@ -117,7 +138,29 @@ async function readBackupData(database: D1Database): Promise<BackupData> {
   return Object.fromEntries(entries);
 }
 
-async function validateBackup(database: D1Database, document: BackupDocument) {
+function insertBackupRows(database: D1Database, definition: TableDefinition, rows: BackupRow[]): D1PreparedStatement[] {
+  const statements: D1PreparedStatement[] = [];
+  const values = definition.columns.map((column) => `json_extract(value, '$.${column}')`).join(", ");
+  const sql = `INSERT INTO ${definition.table} (${definition.columns.join(", ")}) SELECT ${values} FROM json_each(?)`;
+  let chunk: string[] = [];
+  let bytes = 2;
+  function flush() {
+    if (chunk.length) statements.push(database.prepare(sql).bind(`[${chunk.join(",")}]`));
+    chunk = [];
+    bytes = 2;
+  }
+  for (const row of rows) {
+    const encoded = JSON.stringify(row);
+    const size = encoder.encode(encoded).byteLength + 1;
+    if (bytes + size > RESTORE_CHUNK_BYTES) flush();
+    chunk.push(encoded);
+    bytes += size;
+  }
+  flush();
+  return statements;
+}
+
+async function validateBackup(database: D1Database, document: BackupDocument, now = new Date().toISOString()) {
   const errors: string[] = [];
   if (document.format !== BACKUP_FORMAT) errors.push("不是健康提醒备份文件");
   if (![1, 2, 3, BACKUP_VERSION].includes(document.version)) errors.push(`不支持备份版本 ${document.version}`);
@@ -157,7 +200,10 @@ async function validateBackup(database: D1Database, document: BackupDocument) {
       errors.push(`${definition.key} 的记录数与文件摘要不一致`);
     }
   }
-  validateReferences(document.data, errors);
+  if (!errors.length) {
+    validateReferences(document.data, errors);
+    validateScheduleFields(document.data, errors);
+  }
   if (errors.length) {
     throw new AppError(400, "INVALID_BACKUP", `备份校验失败：${errors.slice(0, 8).join("；")}`);
   }
@@ -173,11 +219,80 @@ async function validateBackup(database: D1Database, document: BackupDocument) {
     timezone: document.timezone,
     incoming: recordCounts(document.data),
     existing: Object.fromEntries(existingEntries),
+    queue: previewRestoredQueue(document.data, now),
     warnings: [
       "恢复会替换当前 D1 中的业务数据和通知历史",
+      "过期、停用或旧版本的待发通知不会重新发送；定时调度会重新补足未来任务",
       "Secrets、Bark device key 与 Worker 配置不包含在备份中",
     ],
   };
+}
+
+function validateScheduleFields(data: BackupData, errors: string[]): void {
+  if (!data.profiles?.some((row) => row.id === DEFAULT_PROFILE_ID) ||
+    !data.notificationTargets?.some((row) => row.id === DEFAULT_TARGET_ID && row.profile_id === DEFAULT_PROFILE_ID)) {
+    errors.push("备份缺少默认成员或默认提醒目标");
+  }
+  const date = (value: DatabaseValue | undefined) => typeof value === "string" && isDateString(value);
+  const time = (value: DatabaseValue | undefined) => typeof value === "string" && isTimeString(value);
+  const instant = (value: DatabaseValue | undefined) => typeof value === "string" && isInstantString(value)
+    && new Date(value).toISOString() === value;
+  const interval = (value: DatabaseValue | undefined) => typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= 365;
+  for (const key of ["medicationSchedules", "injectionPlans"] as const) {
+    for (const row of data[key] || []) {
+      if (!validTimeZone(row.timezone) || !date(row.start_date) ||
+        (row.end_date !== null && (!date(row.end_date) || String(row.end_date) < String(row.start_date))) ||
+        (row.materialized_through !== null && !date(row.materialized_through)) || !interval(row.interval_days) ||
+        (key === "injectionPlans" && !time(row.local_time))) {
+        errors.push(`${key} 存在无效的时区、计划日期、时间或间隔`);
+        break;
+      }
+    }
+  }
+  if (data.medicationTimes?.some((row) => !time(row.local_time))) errors.push("服药计划存在无效时间");
+  if (data.injectionRecords?.some((row) => !date(row.scheduled_date) ||
+    (row.rescheduled_to !== null && !date(row.rescheduled_to)) ||
+    (row.completed_at !== null && (typeof row.completed_at !== "string" || !isInstantString(row.completed_at))))) {
+    errors.push("注射记录存在无效日期或完成时间");
+  }
+  if (data.events?.some((row) => !instant(row.event_at)) || data.eventReminders?.some((row) => !instant(row.remind_at))) {
+    errors.push("就诊事项存在无效提醒时间");
+  }
+  if (data.notificationJobs?.some((row) => !instant(row.scheduled_at))) errors.push("通知任务存在无效计划时间");
+}
+
+function validTimeZone(value: DatabaseValue | undefined): boolean {
+  if (typeof value !== "string" || !value) return false;
+  try {
+    new Intl.DateTimeFormat("en", { timeZone: value });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function previewRestoredQueue(data: BackupData, now: string) {
+  const enabledMedications = new Map((data.medications || []).filter((row) => row.enabled === 1).map((row) => [row.id, row.profile_id]));
+  const enabled = (rows: BackupRow[] = []) => new Map(rows.filter((row) => row.enabled === 1).map((row) => [row.id, row]));
+  const events = enabled(data.events);
+  const injections = enabled(data.injectionPlans);
+  const schedules = new Map((data.medicationSchedules || []).filter((row) => enabledMedications.has(row.medication_id))
+    .map((row) => [row.id, { version: row.version, profile_id: enabledMedications.get(row.medication_id) }]));
+  const jobKey = (row: BackupRow) => JSON.stringify([row.source_type, row.source_id, row.scheduled_at, row.target_id]);
+  const jobs = data.notificationJobs || [];
+  const sent = new Set(jobs.filter((row) => row.status === "sent").map(jobKey));
+  let pending = 0;
+  let excluded = 0;
+  for (const job of jobs) {
+    if (job.status === undefined || !QUEUED_STATUSES.has(job.status)) continue;
+    const source = job.source_type === "medication" ? schedules.get(job.source_id)
+      : job.source_type === "injection" ? injections.get(job.source_id)
+      : job.source_type === "event" ? events.get(job.source_id) : undefined;
+    if (String(job.scheduled_at) > now && source && source.version === job.source_version &&
+      source.profile_id === job.profile_id && !sent.has(jobKey(job))) pending += 1;
+    else excluded += 1;
+  }
+  return { pending, excluded };
 }
 
 function validateReferences(data: BackupData, errors: string[]): void {
@@ -237,17 +352,43 @@ async function readDocument(context: Parameters<typeof readJsonObject>[0]): Prom
   return normalizeDocument(await readJsonObject(context));
 }
 
-async function readJsonObject(context: { req: { text(): Promise<string> } }): Promise<Record<string, unknown>> {
-  const raw = await context.req.text();
-  if (new TextEncoder().encode(raw).byteLength > MAX_BACKUP_BYTES) {
-    throw new AppError(413, "BACKUP_TOO_LARGE", "备份文件不能超过 5 MB");
+async function readJsonObject(
+  context: { req: { raw: Request } },
+  maxBytes = MAX_BACKUP_BYTES,
+): Promise<Record<string, unknown>> {
+  const reader = context.req.raw.body?.getReader();
+  const decoder = new TextDecoder();
+  let bytes = 0;
+  const chunks: string[] = [];
+  if (reader) {
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        bytes += value.byteLength;
+        if (bytes > maxBytes) {
+          await reader.cancel();
+          assertBackupSize(bytes, maxBytes);
+        }
+        chunks.push(decoder.decode(value, { stream: true }));
+      }
+    } finally {
+      reader.releaseLock();
+    }
   }
+  chunks.push(decoder.decode());
   try {
-    const value = JSON.parse(raw) as unknown;
+    const value = JSON.parse(chunks.join("")) as unknown;
     if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("invalid");
     return value as Record<string, unknown>;
   } catch {
     throw new AppError(400, "INVALID_JSON", "备份文件不是有效 JSON");
+  }
+}
+
+function assertBackupSize(bytes: number, maxBytes = MAX_BACKUP_BYTES): void {
+  if (bytes > maxBytes) {
+    throw new AppError(413, "BACKUP_TOO_LARGE", "管理端支持最大 10 MB 的 JSON 备份；更大的数据请用 Cloudflare D1 备份恢复");
   }
 }
 

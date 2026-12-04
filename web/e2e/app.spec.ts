@@ -1,4 +1,8 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Locator } from "@playwright/test";
+
+async function expectNoHorizontalScroll(element: Locator) {
+  await expect.poll(() => element.evaluate((node) => node.scrollWidth - node.clientWidth)).toBeLessThanOrEqual(1);
+}
 
 test("logs in and renders responsive navigation", async ({ page }, testInfo) => {
   await page.goto("/");
@@ -10,6 +14,10 @@ test("logs in and renders responsive navigation", async ({ page }, testInfo) => 
   if (testInfo.project.name === "mobile") {
     await expect(page.locator(".bottom-nav")).toBeVisible();
     await expect(page.locator(".sidebar")).toBeHidden();
+    await page.getByRole("link", { name: "系统", exact: true }).click();
+    await page.getByRole("button", { name: "退出登录" }).click();
+    await expect(page.getByRole("heading", { name: "管理端登录" })).toBeVisible();
+    return;
   } else {
     await expect(page.locator(".sidebar")).toBeVisible();
   }
@@ -40,7 +48,7 @@ test("creates and removes a medication plan", async ({ page }, testInfo) => {
   await page.getByLabel("开始日期").fill(tomorrow);
   await page.getByLabel("服药周期").selectOption("interval_days");
   await page.getByLabel("间隔天数").fill("3");
-  await page.getByRole("button", { name: "服用时间 1" }).click();
+  await page.getByRole("button", { name: "服用时间 1", exact: true }).click();
   await page.getByRole("button", { name: "09" }).click();
   await page.getByRole("button", { name: "30" }).click();
   await page.getByRole("button", { name: "完成" }).click();
@@ -70,30 +78,50 @@ test("creates an alternating injection plan", async ({ page }, testInfo) => {
   await page.getByRole("button", { name: "登录" }).click();
   await page.getByRole("link", { name: "注射" }).click();
   await expect(page.getByRole("heading", { name: "注射计划" })).toBeVisible();
-  await page.getByRole("button", { name: "新增" }).click();
-  await expect(page.getByRole("button", { name: "测试通知" })).toBeVisible();
+  if (testInfo.project.name === "mobile") await page.setViewportSize({ width: 320, height: 640 });
+  await page.getByRole("button", { name: "新增计划" }).click();
+  const planDialog = page.getByRole("dialog", { name: "新增注射计划" });
+  await expect(planDialog.getByRole("button", { name: "测试通知" })).toBeVisible();
+  await expectNoHorizontalScroll(planDialog.locator(".modal-body"));
 
-  const name = `注射测试-${testInfo.project.name}`;
-  const tomorrow = new Date(Date.now() + 86_400_000).toISOString().slice(0, 10);
+  const name = `注射测试-${testInfo.project.name}-${"长名称".repeat(12)}`;
+  const tomorrow = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Shanghai" })
+    .format(new Date(Date.now() + 86_400_000));
   await page.getByLabel("名称").fill(name);
   await page.getByLabel("单次剂量").fill("1 支");
   await page.getByLabel("开始日期").fill(tomorrow);
   await page.getByLabel("注射间隔（天）").fill("3");
+  await page.getByLabel("注射时间").fill("20:00");
   await page.getByRole("button", { name: "右侧" }).click();
   await page.getByRole("button", { name: "保存" }).click();
 
   const card = page.getByRole("article").filter({ hasText: name });
   await expect(card.getByRole("heading", { name })).toBeVisible();
   await expect(card).toContainText("每隔 3 天");
-  await expect(card).toContainText("下一次预计右侧");
+  await expect(card.locator(".injection-next")).toContainText(`${tomorrow} 20:00 · 右侧`);
+  await expectNoHorizontalScroll(page.locator("html"));
 
   await card.getByRole("button", { name: "执行记录" }).click();
   const recordDialog = page.getByRole("dialog", { name: `${name} · 执行记录` });
+  await expectNoHorizontalScroll(recordDialog.locator(".modal-body"));
+  await expect(recordDialog.getByRole("button", { name: "右侧" })).toHaveAttribute("aria-pressed", "false");
+  await recordDialog.getByRole("button", { name: "保存记录" }).click();
+  await expect(recordDialog).toContainText("请选择实际注射侧别");
   await recordDialog.getByRole("button", { name: "右侧" }).click();
+  await recordDialog.getByLabel("原计划日期").fill(tomorrow);
   await recordDialog.getByRole("button", { name: "保存记录" }).click();
   await expect(recordDialog).toContainText("执行记录已保存");
-  await recordDialog.getByRole("button", { name: "关闭" }).click();
-  await expect(card).toContainText("下一次预计左侧");
+  await expect(recordDialog.getByText(`${tomorrow} · 已完成 · 右侧`)).toBeVisible();
+  await recordDialog.getByRole("button", { name: `编辑 ${tomorrow} 执行记录` }).click();
+  const correctedDate = new Date(`${tomorrow}T00:00:00Z`);
+  correctedDate.setUTCDate(correctedDate.getUTCDate() + 3);
+  const correctedDay = correctedDate.toISOString().slice(0, 10);
+  await recordDialog.getByLabel("原计划日期").fill(correctedDay);
+  await recordDialog.getByRole("button", { name: "保存记录" }).click();
+  await expect(recordDialog.getByText(`${correctedDay} · 已完成 · 右侧`)).toBeVisible();
+  await expect(recordDialog.getByText(`${tomorrow} · 已完成 · 右侧`)).toHaveCount(0);
+  await recordDialog.locator("form").getByRole("button", { name: "关闭", exact: true }).click();
+  await expect(card.locator(".injection-next")).toContainText("20:00 · 左侧");
 
   page.once("dialog", (dialog) => dialog.accept());
   await card.getByRole("button", { name: "删除" }).click();

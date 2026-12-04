@@ -1,4 +1,11 @@
 import type { NotificationChannel } from "../integrations/bark";
+import { afterRestoreFloor, currentNotificationSource, noOtherProcessingJob, noOtherSentJob } from "./job-eligibility";
+
+const dueJob = `((j.status = 'pending' AND j.scheduled_at <= ?)
+              OR (j.status = 'retry' AND j.next_attempt_at <= ?))`;
+const eligibleJob = `${currentNotificationSource("j")} AND ${afterRestoreFloor("j.scheduled_at")} AND ${noOtherSentJob("j")}`;
+// An older version may already be sending this occurrence. Wait for its result instead of dropping the replacement.
+const claimableJob = `${eligibleJob} AND ${noOtherProcessingJob("j")}`;
 
 interface DueJobRow {
   id: string;
@@ -32,13 +39,15 @@ export async function dispatchDueJobs(
     .bind(nowIso, nowIso, staleBefore)
     .run();
 
+  await database.prepare(
+    `UPDATE notification_jobs AS j SET status = 'canceled', next_attempt_at = NULL, updated_at = ?
+     WHERE ${dueJob} AND NOT (${eligibleJob})`,
+  ).bind(nowIso, nowIso, nowIso).run();
+
   const { results: candidates } = await database
     .prepare(
-      `SELECT id
-       FROM notification_jobs
-       WHERE (status = 'pending' AND scheduled_at <= ?)
-          OR (status = 'retry' AND next_attempt_at <= ?)
-       ORDER BY scheduled_at
+      `SELECT j.id FROM notification_jobs j WHERE ${dueJob} AND ${claimableJob}
+       ORDER BY j.scheduled_at, j.id
        LIMIT 50`,
     )
     .bind(nowIso, nowIso)
@@ -51,13 +60,10 @@ export async function dispatchDueJobs(
     candidates.map((candidate) =>
       database
         .prepare(
-          `UPDATE notification_jobs
+          `UPDATE notification_jobs AS j
            SET status = 'processing', attempts = attempts + 1,
                claim_token = ?, claimed_at = ?, updated_at = ?
-           WHERE id = ? AND (
-             (status = 'pending' AND scheduled_at <= ?)
-             OR (status = 'retry' AND next_attempt_at <= ?)
-           )`,
+           WHERE id = ? AND ${dueJob} AND ${claimableJob}`,
         )
         .bind(claimToken, nowIso, nowIso, candidate.id, nowIso, nowIso),
     ),
@@ -75,6 +81,17 @@ export async function dispatchDueJobs(
   let sent = 0;
   let failed = 0;
   for (const job of jobs) {
+    const stillEligible = await database.prepare(
+      `SELECT 1 FROM notification_jobs j WHERE j.id = ? AND j.claim_token = ? AND j.status = 'processing'
+       AND ${eligibleJob}`,
+    ).bind(job.id, claimToken).first();
+    if (!stillEligible) {
+      await database.prepare(
+        `UPDATE notification_jobs SET status = 'canceled', next_attempt_at = NULL, claim_token = NULL,
+           claimed_at = NULL, updated_at = ? WHERE id = ? AND claim_token = ?`,
+      ).bind(nowIso, job.id, claimToken).run();
+      continue;
+    }
     let result;
     try {
       result = await channel.send({

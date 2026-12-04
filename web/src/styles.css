@@ -37,7 +37,8 @@ a { color: inherit; }
 .sidebar-status:hover { color: #fff; background: #224b43; }
 .sidebar-status.attention { color: #f0c979; }
 .sidebar-status.unavailable { color: #f2a6ac; }
-.logout-button { width: 100%; text-align: left; }
+.sidebar-logout > button { width: 100%; }
+.mobile-logout { display: none; }
 .main-content { min-width: 0; }
 .page-container { width: min(1160px, 100%); margin: 0 auto; padding: 30px 34px 56px; }
 .bottom-nav { display: none; }
@@ -250,6 +251,21 @@ a { color: inherit; }
 .form-grid.align-end { align-items: end; }
 .rotation-preview { display: flex; align-items: center; gap: 9px; min-height: 42px; padding: 10px 12px; color: #4e5f5a; background: #f3f7f5; border: 1px solid #dce7e3; border-radius: 6px; font-size: 13px; }
 .rotation-preview svg { flex: 0 0 auto; color: #9a5b0b; }
+.injection-card .item-title > div { min-width: 0; overflow-wrap: anywhere; }
+.injection-next { display: grid; grid-template-columns: 20px minmax(0, 1fr); align-items: center; gap: 11px; margin-top: 16px; padding: 12px; color: #275448; background: #e8f4f0; border-radius: 6px; }
+.injection-next span, .injection-next strong { display: block; }
+.injection-next span { font-size: 12px; }
+.injection-next strong { margin-top: 3px; font-size: 15px; font-variant-numeric: tabular-nums; }
+.injection-card.disabled .injection-next { color: #52635e; background: #e8eceb; }
+.injection-card-actions > :first-child { margin-right: auto; }
+.injection-dialog .modal-header { gap: 8px; padding-block: 6px; }
+.injection-dialog .modal-header h2 { min-width: 0; overflow-wrap: anywhere; }
+.injection-dialog .modal-header .icon-button { flex: 0 0 auto; }
+.injection-dialog .modal-body { overscroll-behavior: contain; }
+.injection-dialog .side-control { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.injection-dialog .segmented-control button { min-height: 44px; }
+.injection-field-hint { color: var(--muted); font-size: 12px; font-weight: 400; line-height: 1.45; }
+.injection-test-hint { margin: 0; }
 .injection-history, .medication-history { margin: 22px -20px -20px; border-top: 1px solid var(--border); }
 .injection-history-list, .medication-history-list { display: flex; flex-direction: column; }
 .injection-history-row, .medication-history-row { display: flex; min-height: 64px; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 12px 10px 20px; border-bottom: 1px solid #e7ecea; }
@@ -317,6 +333,7 @@ a { color: inherit; }
 .restore-table > div:last-child { border-bottom: 0; }
 .restore-table > div > :not(:first-child) { text-align: right; font-variant-numeric: tabular-nums; }
 .restore-table-header { color: var(--muted); font-size: 11px !important; }
+.restore-queue-summary { margin: 14px 0 0; color: var(--muted); font-size: 13px; line-height: 1.5; }
 .restore-warnings { margin: 14px 0 0; padding-left: 20px; color: #765015; font-size: 12px; line-height: 1.6; }
 .danger-confirm { background: #a8323c; }
 .danger-confirm:hover { background: #8e2832; }
@@ -352,6 +369,7 @@ a { color: inherit; }
 @media (max-width: 680px) {
   .app-shell { display: block; }
   .sidebar { display: none; }
+  .mobile-logout { display: grid; gap: 8px; margin-top: 20px; }
   .main-content { min-height: 100vh; padding-bottom: calc(66px + env(safe-area-inset-bottom)); }
   .bottom-nav { position: fixed; inset: auto 0 0; z-index: 30; display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); height: calc(62px + env(safe-area-inset-bottom)); padding: 4px 4px env(safe-area-inset-bottom); background: rgba(255, 255, 255, .97); border-top: 1px solid #d8e0dd; }
   .bottom-link { display: flex; min-width: 0; flex-direction: column; align-items: center; justify-content: center; gap: 3px; color: #6b7975; text-decoration: none; font-size: 10px; border-radius: 6px; }
@@ -414,7 +432,18 @@ a { color: inherit; }
   .medication-slot-row > button { grid-column: 2; grid-row: 1 / span 2; align-self: center; }
   .weekday-control { gap: 4px; }
   .record-status-control { grid-template-columns: 1fr; }
-  .injection-history { margin-inline: -16px; }
+  .injections-page .header-actions .primary-button { width: auto; padding-inline: 12px; }
+  .injections-page .header-actions .primary-button span { display: inline; }
+  .injection-card-actions { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 6px; margin-right: 0; }
+  .injection-card-actions > :first-child { margin-right: 0; padding-inline: 6px; }
+  .injection-dialog { max-height: 92dvh; }
+  .injection-dialog .modal-body { padding-bottom: calc(16px + env(safe-area-inset-bottom)); }
+  .injection-dialog .field-group :is(input, textarea) { min-height: 44px; font-size: 16px; }
+  .injection-dialog .record-status-control { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 2px; }
+  .injection-dialog .record-status-control button { gap: 4px; padding-inline: 3px; }
+  .injection-dialog .form-actions:not(.split-actions) > button { flex: 1; }
+  .injection-history { margin: 22px -16px calc(-16px - env(safe-area-inset-bottom)); }
+  .injection-history-row { padding-inline: 14px 8px; }
   .time-dial-panel { width: min(300px, calc(100vw - 48px)); }
   .clock-face { width: 220px; height: 220px; }
   .record-content { padding: 14px; }

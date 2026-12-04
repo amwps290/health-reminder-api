@@ -19,7 +19,8 @@ const eventInput = z
       .array(z.string().refine(isInstantString, "必须是包含时区的 RFC3339 时间"))
       .min(1)
       .max(12)
-      .refine((values) => new Set(values.map((value) => new Date(value).toISOString())).size === values.length, "提醒时间不能重复"),
+      .refine((values) => !values.every(isInstantString) ||
+        new Set(values.map((value) => Date.parse(value))).size === values.length, "提醒时间不能重复"),
     enabled: z.boolean().default(true),
   })
   .refine(
@@ -107,8 +108,8 @@ eventRoutes.put("/:id", async (context) => {
         .bind(crypto.randomUUID(), id, time),
     ),
   ]);
-  await cancelEventJobs(context.env.DB, id, timestamp);
   if (input.enabled) await regenerateEventJobs(context.env.DB, id, now);
+  else await cancelEventJobs(context.env.DB, id, timestamp);
   return context.json({ data: await getEvent(context.env.DB, existing.id) });
 });
 

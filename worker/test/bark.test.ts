@@ -54,7 +54,6 @@ describe("BarkChannel", () => {
       event: "bark_push_succeeded",
       httpStatus: 200,
       providerCode: 200,
-      providerMessage: "success",
     });
     expect(logger.log.mock.calls.flat().join(" ")).not.toContain("device-key");
     expect(logger.log.mock.calls.flat().join(" ")).not.toContain("钙片");
@@ -149,19 +148,29 @@ describe("BarkChannel", () => {
     expect(result).toMatchObject({
       success: false,
       httpStatus: 418,
-      providerMessage: "I'm a teapot",
+      providerMessage: null,
       errorCode: "BARK_REJECTED_418",
     });
     expect(JSON.parse(logger.error.mock.calls[0]![0])).toMatchObject({
       event: "bark_push_failed",
       phase: "response",
       httpStatus: 418,
-      providerMessage: "I'm a teapot",
       errorCode: "BARK_REJECTED_418",
     });
+    expect(logger.error.mock.calls.flat().join(" ")).not.toContain("I'm a teapot");
   });
 
-  it("logs the underlying network error without exposing notification content", async () => {
+  it("rejects a proxy maintenance page even when HTTP says 200", async () => {
+    const fetcher = vi.fn<typeof fetch>().mockResolvedValue(new Response("<html>maintenance</html>"));
+    const logger = { log: vi.fn(), error: vi.fn() };
+    const channel = new BarkChannel({ BARK_DEVICE_KEY: "fake-key" } as Env, fetcher, logger);
+    expect(await channel.send({ title: "test", body: "test", group: "health-test", level: "active" }))
+      .toMatchObject({ success: false, errorCode: "BARK_INVALID_RESPONSE", providerMessage: null });
+    expect(fetcher.mock.calls[0]?.[1]).toMatchObject({ signal: expect.any(AbortSignal), redirect: "error" });
+    expect(logger.error.mock.calls.flat().join(" ")).not.toContain("maintenance");
+  });
+
+  it("logs a safe network error classification without exposing notification content", async () => {
     const logger = { log: vi.fn(), error: vi.fn() };
     const fetcher = vi.fn<typeof fetch>().mockRejectedValue(new TypeError("connect ETIMEDOUT"));
     const channel = new BarkChannel(
@@ -188,9 +197,8 @@ describe("BarkChannel", () => {
       phase: "network",
       endpoint: "https://bark.example.test/push",
       errorCode: "BARK_NETWORK_ERROR",
-      errorName: "TypeError",
-      errorMessage: "connect ETIMEDOUT",
     });
+    expect(failureLog).not.toContain("connect ETIMEDOUT");
     expect(failureLog).not.toContain("secret-device-key");
     expect(failureLog).not.toContain("私人提醒");
     expect(failureLog).not.toContain("敏感健康信息");

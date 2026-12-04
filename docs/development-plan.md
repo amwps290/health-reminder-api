@@ -79,6 +79,8 @@ healthreminder/
 
 计划新增或修改时，Worker 生成未来 30 天的 `notification_jobs`。每日 Cron 会继续补足滚动窗口。每分钟 Cron 领取到期任务，调用 Bark，记录成功结果或按有限次数安排重试。
 
+注射侧别按有效日期在整个计划里的顺序计算，不受每次生成任务数量的影响。未记录完成时从计划的首次侧别开始轮换；记录实际侧别后，后续计划以该记录为准重新计算。跳过不占一次轮换，改期按新日期排序，同一计划同一天只生成一条提醒。部署轮换修复后的第一次调度会原地校正当前计划版本中待发送和待重试的注射通知正文，不改写已发送历史，也不需要重新保存计划。
+
 每个任务使用唯一去重键，例如：
 
 ```text
@@ -101,7 +103,7 @@ GET/POST             /api/v1/medications/:id/records
 DELETE               /api/v1/medications/:id/records/:recordId
 GET/POST/PUT/DELETE  /api/v1/injections
 GET/POST             /api/v1/injections/:id/records
-DELETE               /api/v1/injections/:id/records/:recordId
+PUT/DELETE           /api/v1/injections/:id/records/:recordId
 GET/POST/PUT/DELETE  /api/v1/events
 GET/POST/PUT/DELETE  /api/v1/medical-notes
 GET/POST/PUT/DELETE  /api/v1/questions
@@ -119,7 +121,7 @@ GET                  /api/v1/system/status
 
 系统状态只有在最近一次 Cron 于 3 分钟内成功完成、没有过期或失败任务，并且 Bark 在最近 7 天
 存在成功测试或投递时才返回 `healthy`；其余情况返回 `attention` 或 `unavailable`。Bark 成功仅表示
-服务端接受请求，不代表 APNs 已经让 iPhone 展示通知。失败任务可由管理员手动重新排队。
+服务端接受请求，不代表 APNs 已经让 iPhone 展示通知。只有当前有效计划中未成功发送的失败任务可由管理员手动重新排队。部分计划补建失败时，调度仍会处理其他已到期任务，并在管理端报告异常。
 
 系统页支持全量 JSON 与 CSV 导出。JSON 带格式版本和记录数量，可在恢复前校验字段、主外键和
 记录数并预览替换范围；确认后以 D1 原子批处理恢复。CSV 用于人工审阅，不用于自动恢复。备份包含
