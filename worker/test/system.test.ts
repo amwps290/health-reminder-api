@@ -93,13 +93,18 @@ describe("system health and recovery", () => {
     await insertFailedJob("manual-retry-job", now);
 
     const deliveriesResponse = await request("/api/v1/deliveries");
-    const deliveriesBody = await deliveriesResponse.json() as {
-      data: Array<{ job_id: string; job_status: string; attempts: number }>;
-    };
-    expect(deliveriesBody.data[0]).toMatchObject({
-      job_id: "manual-retry-job",
-      job_status: "failed",
-      attempts: 4,
+    expect(deliveriesResponse.status).toBe(200);
+    expect(deliveriesResponse.headers.get("Cache-Control")).toBe("no-store");
+    expect(await deliveriesResponse.json()).toMatchObject({
+      data: [expect.objectContaining({
+        job_id: "manual-retry-job",
+        job_status: "failed",
+        attempts: 4,
+        title: "检查提醒",
+        body: "测试正文\n检查说明",
+        http_status: 502,
+        error_code: "BARK_REJECTED_502",
+      })],
     });
 
     const retryResponse = await request(
@@ -137,6 +142,11 @@ describe("system health and recovery", () => {
       .first<{ count: number }>();
     expect(deliveryCount?.count).toBe(1);
   });
+  it("does not expose delivery records to unsigned requests", async () => {
+    const response = await app.request("https://local.test/api/v1/deliveries", {}, env as Env);
+    expect(response.status).toBe(401);
+    expect(await response.json()).not.toHaveProperty("data");
+  });
 });
 
 async function insertFailedJob(id: string, now: string): Promise<void> {
@@ -151,7 +161,7 @@ async function insertFailedJob(id: string, now: string): Promise<void> {
            id, profile_id, target_id, source_type, source_id, source_version,
            dedupe_key, scheduled_at, title, body, group_name, status,
            attempts, last_error, created_at, updated_at
-         ) VALUES (?, ?, ?, 'event', ?, 1, ?, ?, '检查提醒', '测试正文',
+         ) VALUES (?, ?, ?, 'event', ?, 1, ?, ?, '检查提醒', ?,
                    'health-event', 'failed', 4, 'BARK_REJECTED_502', ?, ?)`,
       )
       .bind(
@@ -161,6 +171,7 @@ async function insertFailedJob(id: string, now: string): Promise<void> {
         id,
         `test:${id}`,
         now,
+        "测试正文\n检查说明",
         now,
         now,
       ),

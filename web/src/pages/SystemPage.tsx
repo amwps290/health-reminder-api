@@ -1,13 +1,20 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Activity, BellRing, CheckCircle2, Clock3, FileJson, FileUp, RefreshCw, RotateCcw, Send, Server, Table2, TriangleAlert } from "lucide-react";
+import { Activity, BellRing, CheckCircle2, ChevronDown, Clock3, FileJson, FileUp, RefreshCw, RotateCcw, Send, Server, Table2, TriangleAlert } from "lucide-react";
 import { useRef, useState } from "react";
 import { api, downloadApiFile, jsonBody } from "../api";
 import { LogoutButton } from "../components/LogoutButton";
 import { Modal } from "../components/Modal";
 import { PageHeader } from "../components/PageHeader";
 import { EmptyState, ErrorNotice, LoadingView } from "../components/StateViews";
+import { StatusBadge } from "../components/StatusBadge";
 import type { Delivery, SystemStatus } from "../types";
-import { formatDateTime } from "../utils";
+import { BUSINESS_TIME_ZONE, formatDateTime } from "../utils";
+
+const deliveryDateTime = new Intl.DateTimeFormat("zh-CN", {
+  year: "numeric", month: "2-digit", day: "2-digit",
+  hour: "2-digit", minute: "2-digit", second: "2-digit",
+  hourCycle: "h23", timeZone: BUSINESS_TIME_ZONE,
+});
 
 export function SystemPage() {
   const queryClient = useQueryClient();
@@ -157,30 +164,19 @@ export function SystemPage() {
         </div>
       </section>
 
-      <section className="content-section">
-        <div className="section-heading"><h2>最近投递</h2><span>{deliveries.data?.length ?? 0} 条</span></div>
+      <section className="content-section" aria-labelledby="recent-delivery-heading">
+        <div className="section-heading"><h2 id="recent-delivery-heading">最近投递</h2><span>{deliveries.data?.length ?? 0} 条</span></div>
         {deliveries.isPending && <LoadingView />}
         {deliveries.isError && <ErrorNotice message={deliveries.error.message} />}
         {deliveries.data?.length === 0 && <EmptyState title="还没有投递记录" />}
         <div className="delivery-list">
           {deliveries.data?.map((delivery) => (
-            <article className="delivery-row" key={delivery.id}>
-              <span className={delivery.success ? "delivery-icon success" : "delivery-icon failed"}>{delivery.success ? <CheckCircle2 size={18} /> : <BellRing size={18} />}</span>
-              <div><strong>{delivery.title}</strong><span>{formatDateTime(delivery.attempted_at)}</span></div>
-              <span className={delivery.success ? "delivery-result success" : "delivery-result failed"}>
-                <span>{delivery.success ? "成功" : delivery.error_code || "失败"}</span>
-                {retryableDeliveryIds.has(delivery.id) && (
-                  <button
-                    className="text-button"
-                    onClick={() => retryJob.mutate(delivery.job_id)}
-                    disabled={retryJob.isPending && retryJob.variables === delivery.job_id}
-                  >
-                    <RotateCcw size={14} />
-                    {retryJob.isPending && retryJob.variables === delivery.job_id ? "排队中" : "重新发送"}
-                  </button>
-                )}
-              </span>
-            </article>
+            <DeliveryRow
+              key={delivery.id}
+              delivery={delivery}
+              retrying={retryJob.isPending && retryJob.variables === delivery.job_id}
+              onRetry={retryableDeliveryIds.has(delivery.id) ? () => retryJob.mutate(delivery.job_id) : undefined}
+            />
           ))}
         </div>
       </section>
@@ -195,6 +191,60 @@ export function SystemPage() {
       )}
     </div>
   );
+}
+
+function DeliveryRow({ delivery, retrying, onRetry }: {
+  delivery: Delivery;
+  retrying: boolean;
+  onRetry: (() => void) | undefined;
+}) {
+  const preview = delivery.body?.trim().split(/\r?\n/, 1)[0];
+  const resultLabel = delivery.success ? "Bark 已接受" : "投递失败";
+  const tone = delivery.success ? "success" : "failed";
+  return (
+    <details className="delivery-row">
+      <summary className="delivery-summary">
+        <span className={`delivery-icon ${tone}`}>
+          {delivery.success ? <CheckCircle2 size={18} aria-hidden="true" /> : <BellRing size={18} aria-hidden="true" />}
+        </span>
+        <span className="delivery-summary-copy">
+          <strong>{delivery.title}</strong>
+          <span className="delivery-preview">{preview || "没有正文"}</span>
+          <time dateTime={delivery.attempted_at}>{formatDateTime(delivery.attempted_at)}</time>
+        </span>
+        <span className="delivery-summary-result">
+          <span className={`delivery-result ${tone}`}>{resultLabel}</span>
+          <span className="delivery-detail-affordance">详情<ChevronDown size={15} aria-hidden="true" /></span>
+        </span>
+      </summary>
+      <div className="delivery-details">
+        <div className="delivery-message">
+          <strong>关联任务正文</strong>
+          <p>{preview ? delivery.body : "没有正文"}</p>
+        </div>
+        {!delivery.success && <p className="delivery-note">如果任务后来被修正，正文可能与这次投递尝试时不同。</p>}
+        <dl className="delivery-facts">
+          <div><dt>计划时间（北京时间）</dt><dd><time dateTime={delivery.scheduled_at}>{formatDeliveryTime(delivery.scheduled_at)}</time></dd></div>
+          <div><dt>投递时间（北京时间）</dt><dd><time dateTime={delivery.attempted_at}>{formatDeliveryTime(delivery.attempted_at)}</time></dd></div>
+          <div><dt>HTTP 状态码</dt><dd>{delivery.http_status ?? "—"}</dd></div>
+          <div><dt>Bark 返回码</dt><dd>{delivery.provider_code ?? "—"}</dd></div>
+          <div><dt>任务当前状态</dt><dd><StatusBadge status={delivery.job_status} /></dd></div>
+          {delivery.error_code && <div><dt>本次投递错误</dt><dd><code>{delivery.error_code}</code></dd></div>}
+        </dl>
+        {delivery.success && <p className="delivery-note">Bark 已接受请求，不代表手机已经展示通知。</p>}
+        {onRetry && (
+          <button type="button" className="secondary-button" onClick={onRetry} disabled={retrying}>
+            <RotateCcw size={15} aria-hidden="true" />{retrying ? "排队中" : "重新发送"}
+          </button>
+        )}
+      </div>
+    </details>
+  );
+}
+
+function formatDeliveryTime(value: string): string {
+  const instant = Date.parse(value);
+  return Number.isFinite(instant) ? deliveryDateTime.format(instant) : "—";
 }
 
 interface BackupPreview {

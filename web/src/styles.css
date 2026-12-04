@@ -367,18 +367,34 @@ a { color: inherit; }
 .system-facts div:last-child { border-right: 0; }
 .system-facts dt { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 11px; }
 .system-facts dd { margin: 0; font-size: 17px; font-weight: 680; overflow-wrap: anywhere; }
-.delivery-row { display: grid; grid-template-columns: 34px minmax(0, 1fr) minmax(72px, auto); align-items: center; gap: 11px; min-height: 62px; padding: 10px 18px; border-bottom: 1px solid #e8edeb; }
+.delivery-row { border-bottom: 1px solid var(--border); }
 .delivery-row:last-child { border-bottom: 0; }
-.delivery-icon { display: grid; place-items: center; width: 32px; height: 32px; border-radius: 7px; }
+.delivery-summary { display: grid; grid-template-columns: 32px minmax(0, 1fr) auto; align-items: center; gap: 10px; min-height: 68px; padding: 10px 18px; cursor: pointer; list-style: none; }
+.delivery-summary::-webkit-details-marker { display: none; }
+.delivery-summary:hover, .delivery-row[open] .delivery-summary { background: var(--inset); }
+.delivery-summary:focus-visible { outline-offset: -2px; }
+.delivery-icon { display: grid; place-items: center; width: 32px; height: 32px; border-radius: 9px; }
 .delivery-icon.success { color: #176450; background: #dff0ea; }
 .delivery-icon.failed { color: #a4323d; background: #fde5e7; }
-.delivery-row > div { display: flex; min-width: 0; flex-direction: column; gap: 4px; }
-.delivery-row strong { font-size: 13px; overflow-wrap: anywhere; }
-.delivery-row span { color: var(--muted); font-size: 11px; }
-.delivery-result { display: flex; flex-direction: column; align-items: flex-end; gap: 3px; justify-self: end; overflow-wrap: anywhere; text-align: right; }
+.delivery-summary-copy, .delivery-summary-result { display: grid; min-width: 0; gap: 3px; }
+.delivery-summary-copy strong { font-size: 14px; overflow-wrap: anywhere; }
+.delivery-preview { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--muted); font-size: 13px; }
+.delivery-summary-copy time, .delivery-detail-affordance { color: var(--muted); font-size: 11px; }
+.delivery-summary-result { justify-items: end; }
+.delivery-result { font-size: 12px; font-weight: 650; white-space: nowrap; }
 .delivery-result.success { color: #176450; }
 .delivery-result.failed { color: #a4323d; }
-.delivery-result .text-button { min-height: 28px; padding: 0; font-size: 11px; }
+.delivery-detail-affordance { display: flex; align-items: center; gap: 2px; }
+.delivery-row[open] .delivery-detail-affordance svg { transform: rotate(180deg); }
+.delivery-details { display: grid; justify-items: start; gap: 10px; padding: 14px 18px 16px; }
+.delivery-message { width: 100%; padding: 12px; border-radius: var(--radius-control); background: var(--inset); }
+.delivery-message > strong { font-size: 13px; }
+.delivery-message > p { margin: 6px 0 0; font-size: 14px; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; }
+.delivery-facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 160px), 1fr)); gap: 10px 14px; width: 100%; margin: 0; }
+.delivery-facts > div { min-width: 0; }
+.delivery-facts dt, .delivery-note { color: var(--muted); font-size: 12px; line-height: 1.5; }
+.delivery-facts dd { margin: 3px 0 0; font-size: 13px; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.delivery-note { margin: 0; }
 .backup-actions { display: grid; grid-template-columns: minmax(220px, 1fr) repeat(3, auto); align-items: center; gap: 10px; padding: 16px 18px; }
 .backup-actions > div { display: flex; min-width: 0; flex-direction: column; gap: 4px; }
 .backup-actions strong { font-size: 13px; }
@@ -517,7 +533,8 @@ a { color: inherit; }
   .system-facts div { border-bottom: 1px solid #e6ebe9; }
   .system-facts div:nth-child(2n) { border-right: 0; }
   .system-facts div:last-child { grid-column: 1 / -1; border-right: 0; border-bottom: 0; }
-  .delivery-row { padding-inline: 13px; }
+  .delivery-summary, .delivery-details { padding-inline: 13px; }
+  .delivery-facts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .backup-actions { grid-template-columns: 1fr; padding: 14px; }
   .backup-actions .secondary-button { width: 100%; }
   .restore-summary { grid-template-columns: 1fr; }

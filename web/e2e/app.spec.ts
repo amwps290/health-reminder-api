@@ -85,6 +85,48 @@ test("shows today's priorities and filters the timeline by reminder type", async
   await expect(timeline.getByRole("article")).toHaveCount(3);
 });
 
+test("shows the full notification body and result without sending anything", async ({ page }, testInfo) => {
+  if (testInfo.project.name === "mobile") await page.setViewportSize({ width: 320, height: 640 });
+  const body = "注射计划示例\n计划侧别：左侧\n" + "长说明无分隔符".repeat(35);
+  const failedCode = "BARK_REJECTED_502";
+  const pushRequests: string[] = [];
+  page.on("request", (request) => {
+    if (request.method() === "POST" && /\/notifications\/test|\/notification-jobs\/.*\/retry/.test(request.url())) pushRequests.push(request.url());
+  });
+  await page.route("**/api/v1/deliveries?*", (route) => route.fulfill({ json: { data: [
+    { id: "delivery-success-example", job_id: "delivery-job-injection", attempted_at: "2026-10-21T12:02:15.000Z",
+      scheduled_at: "2026-10-21T12:00:00.000Z", source_type: "injection", title: "注射提醒", body,
+      success: 1, job_status: "sent", http_status: 200, provider_code: 200, error_code: null, attempts: 1, can_retry: 0 },
+    { id: "delivery-failure-example", job_id: "delivery-job-event", attempted_at: "2026-10-21T11:05:00.000Z",
+      scheduled_at: "2026-10-21T11:00:00.000Z", source_type: "event", title: "复诊提醒", body: "复诊通知示例\n请携带相关记录",
+      success: 0, job_status: "failed", http_status: 502, provider_code: null, error_code: failedCode, attempts: 4, can_retry: 1 },
+  ] } }));
+  await page.goto("/system");
+  await page.getByLabel("管理令牌").fill("local-admin-token-at-least-16");
+  await page.getByRole("button", { name: "登录" }).click();
+  const deliveries = page.getByRole("region", { name: "最近投递" });
+  const sent = deliveries.locator(".delivery-row").filter({ hasText: "注射提醒" });
+  const summary = sent.locator("summary");
+  await expect(summary).toContainText("注射计划示例");
+  await expect(summary).toContainText("Bark 已接受");
+  await expect(sent.locator(".delivery-message")).not.toBeVisible();
+  await summary.click();
+  await expect(sent.locator(".delivery-message")).toBeVisible();
+  expect(await sent.locator(".delivery-message p").textContent()).toBe(body);
+  await expect(sent.locator(".delivery-message p")).toHaveCSS("white-space", "pre-wrap");
+  await expect(sent.locator(".delivery-details time")).toHaveCount(2);
+  await expect(sent.locator(".delivery-facts")).toContainText("Bark 返回码200");
+  await expectNoHorizontalScroll(page.locator("html"));
+  await summary.click();
+  await expect(sent.locator(".delivery-message")).not.toBeVisible();
+
+  const failed = deliveries.locator(".delivery-row").filter({ hasText: "复诊提醒" });
+  await failed.locator("summary").click();
+  await expect(failed.locator(".delivery-facts")).toContainText(failedCode);
+  await expect(failed.getByRole("button", { name: "重新发送" })).toBeVisible();
+  expect(pushRequests).toEqual([]);
+});
+
 test("creates and removes a medication plan", async ({ page }, testInfo) => {
   if (testInfo.project.name === "mobile") await page.setViewportSize({ width: 320, height: 640 });
   await page.goto("/");

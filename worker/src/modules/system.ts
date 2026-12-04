@@ -203,16 +203,17 @@ systemRoutes.get("/deliveries", async (context) => {
   const { results } = await context.env.DB
     .prepare(
       `SELECT d.id, d.job_id, d.attempted_at, d.success, d.http_status,
-              d.provider_code, d.error_code, j.source_type, j.scheduled_at, j.title,
+              d.provider_code, d.error_code, j.source_type, j.scheduled_at, j.title, j.body,
               j.status AS job_status, j.attempts, (${retryableJob}) AS can_retry
        FROM notification_deliveries d
        JOIN notification_jobs j ON j.id = d.job_id
        WHERE j.profile_id = ?
-       ORDER BY d.attempted_at DESC
+       ORDER BY d.attempted_at DESC, d.id DESC
        LIMIT ?`,
     )
     .bind(DEFAULT_PROFILE_ID, limit)
     .all();
+  context.header("Cache-Control", "no-store");
   return context.json({ data: results });
 });
 

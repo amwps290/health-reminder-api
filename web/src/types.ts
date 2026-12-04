@@ -220,6 +220,7 @@ export interface Delivery {
   source_type: string;
   scheduled_at: string;
   title: string;
+  body: string;
   job_status: TimelineJob["status"];
   can_retry: 0 | 1;
   attempts: number;
